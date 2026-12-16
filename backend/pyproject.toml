@@ -1,0 +1,21 @@
+[project]
+name = "sentinel-backend"
+version = "1.0.0"
+description = "Sentinel: an autonomous AI SRE agent harness"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008", "E501", "UP042", "B904"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests"]
