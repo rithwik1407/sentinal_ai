@@ -6,8 +6,9 @@ laptop with no Docker, no Postgres and no Redis: SQLite + in-memory fallbacks.
 """
 
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,9 @@ class Settings(BaseSettings):
     # Storage. SQLite by default; set DATABASE_URL=postgresql+psycopg://... for Postgres.
     database_url: str = "sqlite:///./sentinel.db"
     auto_migrate: bool = True
+    # The backend serves the built dashboard (frontend/dist) on the same port, so one process runs everything.
+    serve_frontend: bool = True
+    frontend_dist: str = str(Path(__file__).resolve().parents[2] / "frontend" / "dist")
     # Optional. When set, used for distributed rate limiting.
     redis_url: str | None = None
 
@@ -59,12 +63,21 @@ class Settings(BaseSettings):
     # API.
     api_key: str | None = None  # when set, mutating endpoints require X-API-Key
     rate_limit_per_minute: int = 300
-    cors_origins: str = "http://localhost:5173,http://localhost:3000,http://localhost:8080"
+    cors_origins: str = "http://localhost:5173"
     worker_threads: int = 4
 
     # Observability.
     otel_exporter_otlp_endpoint: str | None = None
     otel_service_name: str = "sentinel-backend"
+
+    @field_validator("database_url")
+    @classmethod
+    def _sqlalchemy_driver(cls, v: str) -> str:
+        """Hosting providers hand out postgres:// or postgresql:// URLs; SQLAlchemy needs the psycopg driver."""
+        for prefix in ("postgres://", "postgresql://"):
+            if v.startswith(prefix):
+                return "postgresql+psycopg://" + v[len(prefix):]
+        return v
 
     @property
     def cors_origin_list(self) -> list[str]:

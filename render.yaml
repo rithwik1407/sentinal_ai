@@ -1,0 +1,42 @@
+# Render Blueprint: deploys Sentinel to the cloud without Docker.
+# One Python web service builds the dashboard (Node is available in Render's Python runtime) and serves
+# dashboard + API on a single URL, backed by managed PostgreSQL and Key Value (Redis-compatible).
+#
+# Render dashboard -> New -> Blueprint -> pick this repository. You will be asked for GEMINI_API_KEY
+# (leave it empty to run with the offline playbook). The demo only drives the simulator, so write
+# endpoints are open; set API_KEY to lock them (the dashboard then needs VITE_API_KEY at build time).
+services:
+  - type: web
+    name: sentinel
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt && cd frontend && npm ci --no-audit --no-fund && npm run build
+    startCommand: cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: sentinel-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: sentinel-kv
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LOG_LEVEL
+        value: INFO
+
+  - type: keyvalue
+    name: sentinel-kv
+    plan: free
+    ipAllowList: []
+
+databases:
+  - name: sentinel-db
+    plan: free

@@ -8,18 +8,6 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: sentinel
-          POSTGRES_PASSWORD: sentinel
-          POSTGRES_DB: sentinel_test
-        ports: ["5432:5432"]
-        options: --health-cmd "pg_isready -U sentinel" --health-interval 5s --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports: ["6379:6379"]
     defaults:
       run:
         working-directory: backend
@@ -30,6 +18,14 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements*.txt
+      - name: Start PostgreSQL and Redis (installed on the runner, no containers)
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE USER sentinel WITH PASSWORD 'sentinel' SUPERUSER;"
+          sudo -u postgres createdb -O sentinel sentinel_test
+          sudo apt-get update -q && sudo apt-get install -y -q redis-server
+          sudo systemctl start redis-server
+          redis-cli ping
       - run: pip install -r requirements-dev.txt
       - run: ruff check app tests
       - name: Tests (SQLite + PostgreSQL + Redis)
@@ -59,16 +55,33 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-  docker:
-    runs-on: ubuntu-latest
+  launcher:
+    name: run.py (${{ matrix.os }})
     needs: [backend, frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose build
-      - name: Smoke test the stack
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: One-command setup
+        run: python run.py setup
+      - name: Start and smoke-test the single-port server
+        shell: bash
         run: |
-          docker compose up -d postgres redis backend frontend
-          for i in $(seq 1 40); do curl -fs http://localhost:8000/health && break; sleep 3; done
-          curl -fs http://localhost:3000/ > /dev/null
-          curl -fs http://localhost:3000/api/tools | grep -q restart_service
-          docker compose down -v
+          python run.py --port 8000 > server.log 2>&1 &
+          for i in $(seq 1 60); do curl -fs http://localhost:8000/health && break; sleep 2; done
+          curl -fs http://localhost:8000/ | grep -q 'id="root"'
+          curl -fs http://localhost:8000/incidents/INC-TEST | grep -q 'id="root"'
+          curl -fs http://localhost:8000/api/tools | grep -q restart_service
+          curl -fs -X POST http://localhost:8000/api/simulator/trigger -H 'content-type: application/json' -d '{"fault_type":"high_cpu"}'
+      - if: failure()
+        shell: bash
+        run: cat server.log || true

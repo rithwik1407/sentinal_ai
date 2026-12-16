@@ -8,12 +8,14 @@ from __future__ import annotations
 import logging
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from starlette.staticfiles import StaticFiles
 
 from app.api.routes import router
 from app.api.security import RateLimitMiddleware
@@ -96,7 +98,36 @@ def create_app(settings: Settings | None = None, container: Container | None = N
         return Response(generate_latest(reg), media_type=CONTENT_TYPE_LATEST)
 
     setup_tracing(app, settings.otel_exporter_otlp_endpoint, settings.otel_service_name)
+    if settings.serve_frontend:
+        mount_frontend(app, Path(settings.frontend_dist))
     return app
+
+
+API_PREFIXES = ("api/", "api", "metrics", "health", "docs", "redoc", "openapi.json")
+
+
+def mount_frontend(app: FastAPI, dist: Path) -> bool:
+    """Serve the built React dashboard from the API process (no separate web server needed).
+    Unknown paths return index.html so client-side routes like /incidents/INC-1 work on reload."""
+    index = dist / "index.html"
+    if not index.is_file():
+        log.info("dashboard build not found at %s; serving the API only (run: python run.py build)", dist)
+        return False
+    if (dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+    root = dist.resolve()
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str):
+        if full_path.startswith(API_PREFIXES):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        candidate = (root / full_path).resolve()
+        if full_path and candidate.is_file() and candidate.is_relative_to(root):
+            return FileResponse(candidate)
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+
+    log.info("serving dashboard from %s", dist)
+    return True
 
 
 app = create_app()

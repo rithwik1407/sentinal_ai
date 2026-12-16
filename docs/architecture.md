@@ -85,4 +85,6 @@ flowchart LR
   state is in the database, so the same entry points can run under RQ, Celery or Arq unchanged.
 * **SSE instead of WebSockets.** Updates only flow server → browser. SSE is plain HTTP, reconnects
   on its own, and the server replays missed events from the database using `Last-Event-ID`.
-* **SQLite by default, PostgreSQL in Compose.** Same models and migrations; CI runs the tests on both.
+* **SQLite by default, PostgreSQL when configured.** Same models and migrations; CI runs the tests on both.
+* **One process, one port, no Docker.** The API also serves the built dashboard (`frontend/dist`) with a
+  client-side-routing fallback, so `python run.py` locally and a single web service in the cloud run everything.

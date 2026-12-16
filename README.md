@@ -8,7 +8,7 @@ human to approve it**, applies it once, and only marks the incident resolved aft
 The core of the project is the harness around the model: a runtime, a tool registry, an executor
 and an approval gate. **The model only proposes the next step; tested code decides whether it is
 allowed and runs it.** It works against a realistic simulated environment, so the whole system runs
-on a laptop with no cloud infrastructure, and with no Docker if you prefer.
+on a laptop with one command: no Docker, no cloud infrastructure, no separate database server.
 
 ![Live execution](docs/screenshots/live-approval.png)
 
@@ -58,49 +58,45 @@ flowchart LR
 
 Details: [docs/architecture.md](docs/architecture.md) · [docs/agent-lifecycle.md](docs/agent-lifecycle.md) · [docs/evaluation.md](docs/evaluation.md)
 
-## Quick start without Docker (Windows, macOS, Linux)
+## Quick start (Windows, macOS, Linux, no Docker)
 
-You need Python 3.12+ and Node 20+. Storage is a local SQLite file; Redis is optional.
+You need **Python 3.12+** and **Node.js 20+**. Then, from the repository folder:
 
-**Backend**
-
-```powershell
-cd backend
-python -m venv .venv
-.venv\Scripts\activate            # macOS/Linux: source .venv/bin/activate
-pip install -r requirements-dev.txt
-copy ..\.env.example .env         # macOS/Linux: cp ../.env.example .env
-python -m app.main                # http://localhost:8000/docs
+```
+python run.py
 ```
 
-**Frontend** (second terminal)
-
-```powershell
-cd frontend
-npm install
-npm run dev                       # http://localhost:5173
-```
+The first run creates a virtual environment, installs the Python and Node packages, builds the dashboard
+and creates `backend/.env`. It then serves **the dashboard and the API together on http://localhost:8000**,
+with data in a local SQLite file. Later runs start in a few seconds. Press Ctrl+C to stop.
 
 Open the dashboard, go to **Simulator**, trigger *Database connection exhaustion* and watch
 **Live execution**. Approve the restart when it asks.
 
-To drive several incidents automatically: `python scripts/demo.py` (with the backend running).
-
-## Quick start with Docker
-
-```bash
-cp .env.example .env              # add GEMINI_API_KEY if you have one
-docker compose up --build
-```
-
-| Service | URL |
+| Command | What it does |
 |---|---|
-| Dashboard | http://localhost:3000 |
-| API docs (OpenAPI) | http://localhost:8000/docs |
-| Prometheus | http://localhost:9090 |
-| Grafana (Sentinel dashboard provisioned) | http://localhost:3001 |
+| `python run.py` | Install if needed, build if the dashboard changed, serve everything on :8000 (`--open` opens the browser) |
+| `python run.py dev` | Hot reload while coding: API on :8000, dashboard dev server on :5173 |
+| `python run.py test` | Lint, backend tests, dashboard type-check and build |
+| `python run.py demo` | Drive several incidents through the running server |
+| `python run.py eval` | 20-scenario benchmark (`--provider gemini` once your key is set) |
+| `python run.py doctor` | Check Python, Node, ports and configuration |
+| `python run.py setup --force` | Reinstall dependencies and rebuild |
 
-Compose runs PostgreSQL 16 and Redis 7; migrations run on start.
+On Windows use `py run.py` if `python` is not on your PATH. Use `--port 8080` if port 8000 is taken.
+
+**Optional services.** Point `DATABASE_URL` in `backend/.env` at a PostgreSQL server and set `REDIS_URL` for
+shared rate limiting; both are optional. Prometheus and Grafana configs for local installs are in
+[monitoring/](monitoring/README.md).
+
+## Deploy to the cloud (no Docker)
+
+`render.yaml` is a [Render](https://render.com) Blueprint: one Python web service that builds the dashboard and
+serves dashboard + API on a single URL, plus managed PostgreSQL and Key Value (Redis). In Render choose
+**New → Blueprint**, select this repository, and enter `GEMINI_API_KEY` when asked (or leave it empty).
+Migrations run automatically on start. Any platform that runs a Python web app works the same way:
+build with `pip install -r backend/requirements.txt && cd frontend && npm ci && npm run build`, start with
+`cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
 
 ## Using Gemini
 
@@ -154,6 +150,7 @@ pytest                      # unit + API tests on SQLite
 TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/sentinel_test \
 TEST_REDIS_URL=redis://localhost:6379/0 pytest   # also runs the PostgreSQL/Redis integration tests
 cd ../frontend && npm run build                    # type-check and build
+python run.py test                                 # or all of the above (SQLite) in one command
 ```
 
 85 tests cover tool registration, execution, invalid arguments, timeouts, retries and backoff,
@@ -161,8 +158,8 @@ iteration limits, blocked and hallucinated tool calls, approval and rejection, i
 remediation, state persistence across processes, incident detection, root-cause identification for
 every fault type, recovery verification (including a wrong fix that must not be reported as
 resolved), the Gemini client (mocked HTTP), the API, SSE, rate limiting and API-key auth. CI runs
-them on SQLite, PostgreSQL and Redis, builds the frontend, runs the benchmark, builds the Docker
-images and smoke-tests the stack.
+them on SQLite, PostgreSQL and Redis, builds the frontend, runs the benchmark, and runs `python run.py` on
+Windows, macOS and Linux to smoke-test the single-port server. No containers are used anywhere.
 
 ## Dashboard: interaction and accessibility
 
@@ -211,8 +208,10 @@ backend/app/
   observability/  Prometheus metrics, JSON logging, OpenTelemetry
 backend/alembic/  migrations
 frontend/src/     pages, components, hooks (polling, SSE), API client
-monitoring/       Prometheus config, Grafana provisioning + dashboard
+monitoring/       Prometheus config, Grafana provisioning + dashboard (local installs)
 docs/             architecture, agent lifecycle, evaluation, screenshots
+run.py            one-command launcher: setup, start, dev, test, demo, eval, doctor
+render.yaml       cloud deployment without Docker (Render Blueprint)
 scripts/demo.py   drives several incidents through the API
 ```
 
@@ -229,6 +228,6 @@ scripts/demo.py   drives several incidents through the API
 
 > Autonomous AI SRE agent harness: investigates simulated production incidents with tool calling,
 > ranks root causes with evidence, gates risky fixes behind human approval, verifies recovery,
-> and benchmarks itself. FastAPI · Gemini · PostgreSQL · Redis · React · Prometheus · Docker.
+> and benchmarks itself. FastAPI · Gemini · PostgreSQL · Redis · React · Prometheus.
 
 Topics: `ai-agents` `sre` `llm` `gemini` `fastapi` `react` `observability` `incident-response` `agent-harness` `function-calling`
