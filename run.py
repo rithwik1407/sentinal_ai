@@ -46,9 +46,23 @@ def _supports_color() -> bool:
     return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
 
+def _unicode_ok() -> bool:
+    try:
+        "✓›✗·…".encode(sys.stdout.encoding or "ascii")
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+UNICODE = _unicode_ok()
+
+
 def say(msg: str, kind: str = "info") -> None:
     colors = {"info": "35", "ok": "32", "warn": "33", "err": "31"}
-    mark = {"info": "›", "ok": "✓", "warn": "!", "err": "✗"}[kind]
+    marks = {"info": "›", "ok": "✓", "warn": "!", "err": "✗"} if UNICODE else {"info": ">", "ok": "+", "warn": "!", "err": "x"}
+    mark = marks[kind]
+    if not UNICODE:
+        msg = msg.replace("·", "-").replace("…", "...").replace("→", "->")
     if _supports_color():
         print(f"\033[{colors[kind]}m{mark}\033[0m {msg}", flush=True)
     else:
