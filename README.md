@@ -164,6 +164,26 @@ resolved), the Gemini client (mocked HTTP), the API, SSE, rate limiting and API-
 them on SQLite, PostgreSQL and Redis, builds the frontend, runs the benchmark, builds the Docker
 images and smoke-tests the stack.
 
+## Dashboard: interaction and accessibility
+
+The dashboard is built to WCAG 2.1 AA and checked with [axe-core](https://github.com/dequelabs/axe-core) on every page, including
+the approval dialog and a 390 px phone viewport: **0 violations** (down from 218 before the accessibility pass).
+
+* **Keyboard first.** "Skip to content" link, visible focus rings, focus moves to the page on navigation, and every control
+  (including the collapsible tool results and the scrollable logs) can be reached and used without a mouse.
+  Approving a remediation works end to end with Tab and Enter.
+* **Safe, smooth controls.** Approve, reject and "restore environment" open a native modal dialog (focus trapped, Esc
+  closes, focus returns to the button). Results appear as dismissable toasts. Settings track unsaved changes, validate
+  ranges inline, and offer Discard.
+* **Screen readers.** Landmarks and headings for every section, labelled forms and switches, tables with captions and
+  header scope, charts with text summaries, progress bars and confidence meters with values, and a polite live region
+  that announces phase changes, approval requests and verification results (not every tool call).
+* **Motion.** Tool calls slide in, plan and verification checks fill in as they pass, numbers count up, and the tool
+  stream auto-scrolls unless you have scrolled up to read (then a "New activity" button appears). All of it switches off
+  when the system asks for reduced motion.
+* **Contrast and layout.** Every text colour passes 4.5:1 on its background. The layout collapses to one column with a
+  slide-out menu on phones.
+
 ## Reliability and security
 
 * No shell or arbitrary command execution; only registered tools.

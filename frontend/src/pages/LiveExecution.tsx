@@ -1,13 +1,12 @@
-import { Loader2, Wifi, WifiOff } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { ArrowDown, Loader2, Play, Wifi, WifiOff } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { ApprovalCard } from "../components/incident";
-import { Chip, Empty, Json, PageHeader, Spinner, StatusChip, causeLabel, fmtMs } from "../components/ui";
+import { useFeedback } from "../components/feedback";
+import { ApprovalCard, OutcomeBanner, ToolCard, VerificationChecklist, type ToolCardData } from "../components/incident";
+import { Empty, PageSkeleton, StatusChip, causeLabel, fmtDuration, isTerminal } from "../components/ui";
 import { useIncidentStream } from "../hooks/useIncidentStream";
 import { usePoll } from "../hooks/usePoll";
-import { api, type TimelineEvent } from "../services/api";
-
-interface Card { id: number; tool: string; args: unknown; reasoning?: string; done?: TimelineEvent; started: TimelineEvent | null }
+import { api, type TimelineEvent, type VerificationCheck } from "../services/api";
 
 export default function LiveExecution() {
   const { id } = useParams();
@@ -16,163 +15,215 @@ export default function LiveExecution() {
 
   useEffect(() => {
     if (!id && incidents?.length) {
-      const active = incidents.find((i) => !["resolved", "escalated", "failed"].includes(i.status));
+      const active = incidents.find((i) => !isTerminal(i.status));
       nav(`/live/${(active ?? incidents[0]).id}`, { replace: true });
     }
   }, [id, incidents, nav]);
 
   if (!id) return incidents && !incidents.length
-    ? <div><PageHeader title="Live execution" /><div className="panel"><Empty>No incidents yet. Trigger a failure on the <Link className="text-accent2" to="/simulator">Simulator</Link>.</Empty></div></div>
-    : <Spinner />;
-  return <LiveView id={id} options={incidents ?? []} />;
+    ? <div><h1 className="mb-4 text-xl font-semibold">Live execution</h1><div className="panel"><Empty>No incidents yet. Trigger a failure on the <Link className="text-accent2 underline-offset-2 hover:underline" to="/simulator">Simulator</Link>.</Empty></div></div>
+    : <PageSkeleton />;
+  return <LiveView key={id} id={id} options={incidents ?? []} />;
+}
+
+function useNow(active: boolean) {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!active) return;
+    const t = window.setInterval(() => setNow(Date.now() / 1000), 500);
+    return () => window.clearInterval(t);
+  }, [active]);
+  return now;
 }
 
 function LiveView({ id, options }: { id: string; options: { id: string; title: string; status: string }[] }) {
   const nav = useNavigate();
+  const selectId = useId();
+  const { announce, toast } = useFeedback();
   const { events, status } = useIncidentStream(id);
   const { data: inc, refresh } = usePoll(() => api.incident(id), 2000, [id]);
+  const { data: settings } = usePoll(api.settings, 0);
+  const maxIter = settings?.config.max_iterations ?? 12;
+  const required = settings?.config.verification_checks ?? 3;
 
   const view = useMemo(() => {
-    const cards: Card[] = [];
-    let phase = "queued", step = "", tokens = 0, prompt = 0, completion = 0, lastLatency = 0, llmCalls = 0, retries = 0;
-    const errors: TimelineEvent[] = [], reasoning: TimelineEvent[] = [], checks: TimelineEvent[] = [];
+    const cards: ToolCardData[] = [];
+    let phase = "", lastLatency = 0;
+    const reasoning: TimelineEvent[] = [], checks: VerificationCheck[] = [], errors: TimelineEvent[] = [];
     for (const e of events) {
       const d = e.data;
-      if (e.type === "phase_changed") { phase = d.phase; step = d.step; }
-      if (e.type === "tool_started") cards.push({ id: e.id, tool: d.tool, args: d.args, reasoning: d.reasoning, started: e });
-      if (e.type === "tool_completed" || e.type === "tool_failed") {
-        const open = [...cards].reverse().find((c) => !c.done && c.tool === d.tool);
-        if (open) open.done = e; else cards.push({ id: e.id, tool: d.tool, args: d.args, done: e, started: null });
-        retries += d.retries ?? 0;
+      if (e.type === "phase_changed") phase = d.phase;
+      if (e.type === "tool_started" && d.tool !== "generate_incident_report")
+        cards.push({ key: e.id, index: cards.length + 1, tool: d.tool, args: d.args, reasoning: d.reasoning, state: "running", elapsed: 0, risk: d.tool?.startsWith("get_") || d.tool?.startsWith("inspect") ? "low" : "high", startedAt: new Date(e.created_at).getTime() } as ToolCardData & { startedAt: number });
+      if ((e.type === "tool_completed" || e.type === "tool_failed") && d.tool !== "generate_incident_report") {
+        const open = [...cards].reverse().find((c) => c.state === "running" && c.tool === d.tool);
+        const patch: Partial<ToolCardData> = { state: e.type === "tool_completed" ? "success" : "failed", durationMs: d.duration_ms, retries: d.retries, summary: d.summary, error: d.error, result: d.result, retryErrors: d.retry_errors };
+        if (open) Object.assign(open, patch);
         if (e.type === "tool_failed") errors.push(e);
       }
-      if (e.type === "tool_blocked") cards.push({ id: e.id, tool: d.tool, args: d.args, done: e, started: null });
-      if (e.type === "llm_decision") {
-        llmCalls += 1; prompt += d.prompt_tokens ?? 0; completion += d.completion_tokens ?? 0; lastLatency = d.latency_ms ?? 0;
-        reasoning.push(e);
-      }
-      if (e.type === "llm_error" || e.type === "error" || e.type === "invalid_decision") errors.push(e);
-      if (e.type === "verification_check") checks.push(e);
+      if (e.type === "tool_blocked")
+        cards.push({ key: e.id, index: cards.length + 1, tool: d.tool, args: d.args, state: "blocked", error: d.reason, risk: "low" });
+      if (e.type === "llm_decision") { reasoning.push(e); lastLatency = d.latency_ms ?? lastLatency; }
+      if (["llm_error", "error", "invalid_decision", "remediation_failed"].includes(e.type)) errors.push(e);
+      if (e.type === "verification_check") checks.push(d as VerificationCheck);
     }
-    tokens = prompt + completion;
-    const current = [...cards].reverse().find((c) => !c.done);
-    return { cards, phase, step, tokens, prompt, completion, lastLatency, llmCalls, retries, errors, reasoning, checks, current };
+    return { cards, phase, reasoning, checks, errors, lastLatency };
   }, [events]);
 
+  // Screen-reader announcements for the moments that matter (not every tool call).
+  const announced = useRef(0);
+  useEffect(() => {
+    for (const e of events) {
+      if (e.id <= announced.current) continue;
+      announced.current = e.id;
+      if (status !== "live" || Date.now() - new Date(e.created_at).getTime() > 15000) continue;
+      if (e.type === "phase_changed") announce(`Agent ${String(e.data.phase).replace(/_/g, " ")}: ${e.data.step}`);
+      if (e.type === "approval_requested") { announce(e.message); toast("Approval needed: " + e.message.replace("Approval required: ", ""), "info"); }
+      if (e.type === "verification_result") announce(e.message);
+    }
+  }, [events, status, announce, toast]);
+
   const st = inc?.state;
+  const phase = view.phase || inc?.status || "queued";
+  const running = !isTerminal(phase) && phase !== "queued" && phase !== "awaiting_approval";
+  const now = useNow(!isTerminal(phase));
+  const elapsed = st?.started_at ? (st.finished_at ?? now) - st.started_at : null;
   const pending = inc?.approvals.filter((a) => a.status === "pending") ?? [];
-  const phase = view.phase !== "queued" ? view.phase : inc?.status ?? "queued";
+  const current = [...view.cards].reverse().find((c) => c.state === "running");
+  const completed = view.cards.filter((c) => c.state === "success").length;
+  const investigationDone = view.cards.filter((c) => c.state === "success" && !["restart_service", "rollback_deployment", "clear_application_cache"].includes(c.tool)).length;
+  const verifying = phase === "verifying";
+
+  // Smooth auto-scroll of the tool stream, unless the user has scrolled up to read.
+  const streamRef = useRef<HTMLDivElement>(null);
+  const [stuck, setStuck] = useState(true);
+  const [unseen, setUnseen] = useState(false);
+  useLayoutEffect(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    if (stuck) el.scrollTo({ top: el.scrollHeight, behavior: view.cards.length > 1 ? "smooth" : "auto" });
+    else setUnseen(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view.cards.length]);
+  const onScroll = () => {
+    const el = streamRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    setStuck(atBottom);
+    if (atBottom) setUnseen(false);
+  };
+
+  const start = async () => {
+    try { await api.investigate(id); toast("Agent started."); refresh(); } catch (e) { toast(e instanceof Error ? e.message : String(e), "error"); }
+  };
 
   return (
     <div>
-      <PageHeader title="Live execution" sub="Every step of the agent, streamed over Server-Sent Events as it happens."
-        actions={<>
-          <select className="input w-[340px]" value={id} onChange={(e) => nav(`/live/${e.target.value}`)}>
-            {options.map((o) => <option key={o.id} value={o.id}>{o.id} · {o.status} · {o.title.slice(0, 40)}</option>)}
-          </select>
-          <span className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] ${status === "error" ? "border-bad/40 text-bad" : "border-line2 text-muted"}`}>
-            {status === "error" ? <WifiOff className="h-3.5 w-3.5" /> : <Wifi className="h-3.5 w-3.5" />}SSE {status}
-          </span>
-        </>} />
-
-      <div className="mb-4 flex items-center gap-3">
-        <h2 className="text-[16px] font-semibold">{inc ? `${inc.id} · ${inc.title}` : id}</h2>
+      <div className="mb-4 flex flex-wrap items-center gap-3 animate-fade-in">
+        <h1 className="text-xl font-semibold tracking-tight">{inc ? `${inc.id} · ${inc.title}` : id}</h1>
         <StatusChip status={phase} />
-        {inc?.status === "queued" && <button className="btn-primary" onClick={async () => { await api.investigate(id); refresh(); }}>Start agent</button>}
-        <Link to={`/incidents/${id}`} className="ml-auto text-muted hover:text-fg">Incident details →</Link>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <label htmlFor={selectId} className="sr-only">Incident to watch</label>
+          <select id={selectId} className="input w-[300px] max-w-full" value={id} onChange={(e) => nav(`/live/${e.target.value}`)}>
+            {options.map((o) => <option key={o.id} value={o.id}>{o.id} · {o.status.replace(/_/g, " ")} · {o.title.slice(0, 36)}</option>)}
+          </select>
+          <span role="status" className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] ${status === "error" ? "border-bad/40 text-bad" : "border-line2 text-muted"}`}>
+            {status === "error" ? <WifiOff aria-hidden className="h-3.5 w-3.5" /> : <Wifi aria-hidden className="h-3.5 w-3.5" />}
+            {status === "live" ? "SSE connected" : status === "ended" ? "Run finished" : status === "error" ? "Reconnecting…" : "Connecting…"}
+          </span>
+        </div>
       </div>
 
+      {inc?.status === "queued" && <div className="mb-4"><button type="button" className="btn-primary" onClick={start}><Play aria-hidden className="h-4 w-4" />Start agent</button></div>}
       {pending.map((a) => <div key={a.id} className="mb-4"><ApprovalCard a={a} onDone={refresh} showIncident={false} /></div>)}
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[240px_1fr_290px]">
-        <div className="space-y-4">
-          <div className="panel">
-            <div className="panel-h">Plan</div>
-            <div className="p-3">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[228px_minmax(0,1fr)] xl:grid-cols-[228px_minmax(0,1fr)_280px]">
+        {/* Left: plan and guardrails */}
+        <div className="order-2 space-y-3 lg:order-none">
+          <section aria-labelledby="plan-h" className="panel">
+            <h2 id="plan-h" className="panel-h">Plan</h2>
+            <ol className="px-[14px] py-1.5">
               {(st?.plan ?? []).map((p, i) => {
-                const doneCount = view.cards.filter((c) => c.done && c.done.type === "tool_completed").length;
-                const state = phase === "resolved" || phase === "escalated" || i < doneCount ? "done" : i === doneCount && view.current ? "run" : "todo";
+                const s = isTerminal(phase) || i < investigationDone ? "done" : i === investigationDone && running ? "run" : "todo";
                 return (
-                  <div key={i} className={`flex items-center gap-2.5 py-1.5 ${state === "todo" ? "text-dim" : ""}`}>
-                    <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[10px] ${state === "done" ? "border-ok bg-ok text-bg" : state === "run" ? "border-accent" : "border-line2"}`}>
-                      {state === "done" ? "✓" : state === "run" ? <Loader2 className="h-3 w-3 animate-spin text-accent" /> : ""}
-                    </span>{p}
-                  </div>
+                  <li key={i} className={`flex items-center gap-2.5 py-2 transition-colors duration-300 ${s === "done" ? "text-fg" : s === "run" ? "text-soft" : "text-dim"}`}>
+                    <span aria-hidden className={`inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border-[1.5px] text-[11px] font-bold transition-all duration-300 ${s === "done" ? "border-ok bg-ok text-[#06140e]" : s === "run" ? "animate-spin border-accent border-t-transparent" : "border-[#3a404c]"}`}>{s === "done" ? "✓" : ""}</span>
+                    {p}<span className="sr-only">{s === "done" ? " (done)" : s === "run" ? " (in progress)" : ""}</span>
+                  </li>
                 );
               })}
-              {!st?.plan.length && <div className="text-muted">Waiting for plan…</div>}
-            </div>
-          </div>
-          <div className="panel p-3 text-[12px] leading-6 text-muted">
-            <div className="label mb-1">Guardrails</div>
-            ✓ Registered tools only<br />✓ Schema-checked arguments<br />✓ Iteration limit enforced<br />✓ Repeat calls blocked<br />✓ Approval for risky actions<br />✓ No shell access
-          </div>
+              {!st?.plan.length && <li className="py-2 text-muted">Waiting for plan…</li>}
+            </ol>
+          </section>
+          <section aria-labelledby="guard-h" className="panel px-[14px] py-3">
+            <h2 id="guard-h" className="label">Guardrails</h2>
+            <ul className="mt-2 text-[12px] leading-[1.9]">
+              {["Registered tools only", "Schema-checked args", `Max ${maxIter} iterations`, "Repeat calls blocked", "Approval for risky actions", "No shell access"].map((g) => <li key={g}><span aria-hidden className="text-ok">✓ </span>{g}</li>)}
+            </ul>
+          </section>
         </div>
 
-        <div className="min-w-0 space-y-2.5">
-          {view.cards.length === 0 && <div className="panel"><Empty>{status === "connecting" ? "Connecting…" : "No tool calls yet."}</Empty></div>}
-          {[...view.cards].reverse().slice(0, 30).map((c, idx) => {
-            const d = c.done?.data;
-            const blocked = c.done?.type === "tool_blocked";
-            const failed = c.done?.type === "tool_failed";
-            return (
-              <div key={c.id} className={`panel px-4 py-3 ${blocked ? "border-warn/40" : failed ? "border-bad/40" : !c.done ? "border-accent/50" : ""}`}>
-                <div className="flex items-center gap-2">
-                  <span className="mono text-[11px] text-dim">#{view.cards.length - idx}</span>
-                  <span className={`mono font-semibold ${blocked ? "text-warn" : ""}`}>{c.tool}</span>
-                  <span className="flex-1" />
-                  {!c.done ? <Chip tone="violet"><Loader2 className="h-3 w-3 animate-spin" />running</Chip>
-                    : blocked ? <Chip tone="amber">⛔ blocked</Chip>
-                    : failed ? <Chip tone="red">{d?.status}</Chip>
-                    : <Chip tone="green">✓ {fmtMs(d?.duration_ms ?? 0)}{d?.retries ? ` · ${d.retries} retr${d.retries > 1 ? "ies" : "y"}` : ""}</Chip>}
-                </div>
-                <div className="mono mt-1.5 truncate text-[11.5px] text-muted">{JSON.stringify(c.args)}</div>
-                {c.reasoning && c.reasoning !== "verification" && <div className="mt-1 text-[12px] text-dim">Why: {c.reasoning}</div>}
-                {d && <div className={`mt-1.5 text-[12.5px] ${blocked ? "text-warn" : failed ? "text-bad" : "text-[#c3c8d2]"}`}>→ {blocked ? d.reason : d.summary ?? d.error}</div>}
-                {d && d.retry_errors?.length > 0 && <div className="mt-1 text-[11.5px] text-warn">Retried after: {d.retry_errors.join("; ")}</div>}
-                {d?.result && idx === 0 && <div className="mt-2"><Json value={d.result} max={200} /></div>}
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="space-y-4">
-          <div className="panel">
-            {[
-              ["State", <StatusChip key="s" status={phase} />],
-              ["Current step", <span key="c" className="text-right">{view.step || st?.current_step || "—"}</span>],
-              ["Tool being called", <span key="t" className="mono">{view.current?.tool ?? "—"}</span>],
-              ["Iteration", <span key="i" className="mono">{st?.iteration ?? 0}</span>],
-              ["Tool calls", <span key="tc" className="mono">{view.cards.filter((c) => c.done?.type === "tool_completed").length}</span>],
-              ["Retries", <span key="r" className="mono">{view.retries}</span>],
-              ["Blocked", <span key="b" className="mono">{view.cards.filter((c) => c.done?.type === "tool_blocked").length}</span>],
-              ["Tokens", <span key="tk" className="mono">{(st?.llm.prompt_tokens ?? 0) + (st?.llm.completion_tokens ?? 0) || view.tokens}</span>],
-              ["Model latency", <span key="l" className="mono">{view.lastLatency ? `${Math.round(view.lastLatency)} ms` : st?.llm.last_latency_ms ? `${Math.round(st.llm.last_latency_ms)} ms` : "—"}</span>],
-              ["Planner", <span key="p" className="mono text-[11.5px]">{st?.provider ?? "—"}</span>],
-            ].map(([k, v], i) => (
-              <div key={i} className="flex items-center justify-between gap-3 border-b border-line/70 px-4 py-2 last:border-0"><span className="text-muted">{k}</span>{v}</div>
-            ))}
+        {/* Middle: live tool stream */}
+        <section aria-labelledby="stream-h" className="relative order-1 min-w-0 lg:order-none">
+          {isTerminal(phase) && <div className="mb-3"><OutcomeBanner status={phase} detail={elapsed ? `${fmtDuration(elapsed)} total` : undefined} /></div>}
+          <h2 id="stream-h" className="sr-only">Tool calls</h2>
+          <div ref={streamRef} onScroll={onScroll} role="log" aria-label="Tool calls, oldest first" tabIndex={0}
+            className="max-h-[640px] space-y-[9px] overflow-auto scroll-smooth pr-1">
+            {view.cards.length === 0 && <div className="panel"><Empty>{status === "connecting" ? "Connecting…" : "No tool calls yet."}</Empty></div>}
+            {view.cards.map((c) => {
+              const started = (c as ToolCardData & { startedAt?: number }).startedAt;
+              return <ToolCard key={c.key} c={{ ...c, elapsed: c.state === "running" && started ? Math.max(0, now - started / 1000) : undefined }} expandable />;
+            })}
           </div>
-          <div className="panel">
-            <div className="panel-h">Reasoning</div>
-            <div className="max-h-[220px] space-y-2 overflow-auto p-3 text-[12.5px]">
-              {view.reasoning.length ? view.reasoning.slice(-8).map((e) => <div key={e.id} className="text-muted">{e.message}</div>)
-                : view.cards.filter((c) => c.reasoning && c.reasoning !== "verification").slice(-6).map((c) => <div key={c.id} className="text-muted"><span className="mono text-accent2">{c.tool}</span> — {c.reasoning}</div>)}
-              {st?.hypotheses[0] && <div className="rounded-md bg-bad/10 px-2 py-1.5 text-bad">Top hypothesis: {causeLabel(st.hypotheses[0].cause)} ({Math.round(st.hypotheses[0].confidence * 100)}%)</div>}
-            </div>
-          </div>
-          {view.checks.length > 0 && (
-            <div className="panel">
-              <div className="panel-h">Verification</div>
-              <div className="space-y-1 p-3 text-[12px]">{view.checks.map((e) => <div key={e.id} className={e.data.passed ? "text-ok" : "text-warn"}>{e.message}</div>)}</div>
-            </div>
+          {unseen && !stuck && (
+            <button type="button" onClick={() => { streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: "smooth" }); setUnseen(false); }}
+              className="btn-primary absolute bottom-3 left-1/2 -translate-x-1/2 shadow-lg shadow-black/40 animate-fade-up"><ArrowDown aria-hidden className="h-4 w-4" />New activity</button>
           )}
-          <div className="panel">
-            <div className="panel-h">Errors <span className="font-normal text-muted">{view.errors.length}</span></div>
-            <div className="max-h-[180px] space-y-1.5 overflow-auto p-3 text-[12px]">
-              {view.errors.length ? view.errors.map((e) => <div key={e.id} className="text-bad">{e.message}</div>) : <div className="text-muted">None</div>}
+        </section>
+
+        {/* Right: state, reasoning, verification */}
+        <div className="order-3 space-y-3 lg:order-none lg:col-span-2 xl:col-span-1">
+          <section aria-labelledby="state-h" className="panel py-1">
+            <h2 id="state-h" className="sr-only">Agent state</h2>
+            <dl>
+              {([
+                ["Step", `${Math.min(st?.iteration ?? 0, maxIter)} / ${maxIter}`],
+                ["Tool being called", current?.tool ?? "—"],
+                ["Tool calls", `${completed}${(st?.blocked_calls ?? 0) ? ` (+${st?.blocked_calls} blocked)` : ""}`],
+                ["Retries", String(st?.retries ?? 0)],
+                ["Tokens", ((st?.llm.prompt_tokens ?? 0) + (st?.llm.completion_tokens ?? 0)).toLocaleString()],
+                ["Model latency", view.lastLatency || st?.llm.last_latency_ms ? `${Math.round(view.lastLatency || st!.llm.last_latency_ms)} ms` : "—"],
+                ["Elapsed", elapsed !== null ? `${elapsed.toFixed(1)} s` : "—"],
+                ["Planner", st?.provider ?? "—"],
+              ] as const).map(([k, v]) => (
+                <div key={k} className="flex items-center justify-between gap-3 border-b border-line/70 px-[14px] py-[9px] last:border-0">
+                  <dt className="text-muted">{k}</dt><dd className="mono truncate text-right">{v}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+          <section aria-labelledby="reason-h" className="panel px-[14px] py-[13px]">
+            <h2 id="reason-h" className="label">Agent reasoning</h2>
+            <div className="mt-2 space-y-2 text-[13px] leading-[1.55]">
+              {(view.reasoning.length ? view.reasoning.slice(-3).map((e) => <p key={e.id} className="animate-fade-in">{e.message}</p>)
+                : view.cards.filter((c) => c.reasoning && c.reasoning !== "verification").slice(-2).map((c) => <p key={c.key} className="animate-fade-in"><span className="mono text-accent2">{c.tool}</span>: {c.reasoning}</p>))}
+              {!view.cards.length && <p className="text-muted">Waiting for the first step…</p>}
+              {st?.hypotheses[0] && <p className="rounded-md bg-bad/10 px-2 py-1.5 text-bad">Top hypothesis: {causeLabel(st.hypotheses[0].cause)} ({Math.round(st.hypotheses[0].confidence * 100)}%)</p>}
             </div>
-          </div>
+          </section>
+          {(verifying || view.checks.length > 0 || st?.verification) && (
+            <section aria-labelledby="verify-h" className="panel animate-fade-up">
+              <h2 id="verify-h" className="panel-h">Verification <span className="text-[11px] font-normal text-dim">no "resolved" without proof</span></h2>
+              <div className="px-[14px] py-1.5"><VerificationChecklist v={st?.verification ?? null} verifying={verifying} required={required} liveChecks={view.checks} /></div>
+            </section>
+          )}
+          {view.errors.length > 0 && (
+            <section aria-labelledby="err-h" className="panel">
+              <h2 id="err-h" className="panel-h">Errors <span className="font-normal text-muted">{view.errors.length}</span></h2>
+              <ul className="max-h-[180px] space-y-1.5 overflow-auto p-3 text-[12px]">{view.errors.map((e) => <li key={e.id} className="text-bad">{e.message}</li>)}</ul>
+            </section>
+          )}
+          {running && <p className="flex items-center gap-2 text-[12px] text-dim"><Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />Updating live</p>}
         </div>
       </div>
     </div>

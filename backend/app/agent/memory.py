@@ -55,6 +55,13 @@ def summarize(tool: str, r: dict[str, Any] | None) -> str:
             d = ds[0]
             return (f"{r['count']} deployment(s) in {r['hours']}h; latest {d['service']} {d['version']} "
                     f"'{d['change']}' {d['minutes_ago']} min ago")
+        if tool == "restart_service":
+            return (f"rolling restart of {r['replicas_restarted']} replicas · "
+                    f"{r['db_connections_released']} DB connections released")
+        if tool == "rollback_deployment":
+            return f"rolled back {r['service']} {r['from_version']} -> {r['to_version']}"
+        if tool == "clear_application_cache":
+            return f"flushed {r['keys_evicted']:,} keys in {r['namespace']}"
         if tool == "generate_incident_report":
             return f"report generated ({r.get('status')})"
     except (KeyError, IndexError, TypeError, ValueError):

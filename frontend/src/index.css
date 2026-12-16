@@ -1,14 +1,17 @@
 @import "tailwindcss";
 
+/* Palette matches the Sentinel demo video. Every text colour passes WCAG AA (4.5:1) on bg, panel and panel2. */
 @theme {
   --color-bg: #0b0c0f;
+  --color-side: #0d0f13;
   --color-panel: #111318;
   --color-panel2: #161a21;
   --color-line: #1f232b;
   --color-line2: #2a2f3a;
   --color-fg: #e6e8ec;
-  --color-muted: #8a91a0;
-  --color-dim: #5d6472;
+  --color-soft: #c3c8d2;
+  --color-muted: #a5acb9;
+  --color-dim: #8c93a1;
   --color-accent: #8b7cf6;
   --color-accent2: #a99cfa;
   --color-ok: #34d399;
@@ -16,7 +19,19 @@
   --color-warn: #fbbf24;
   --color-info: #60a5fa;
   --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --font-mono: "JetBrains Mono", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --animate-fade-up: fade-up 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-fade-in: fade-in 0.25s ease-out both;
+  --animate-slide-in: slide-in 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-shimmer: shimmer 1.4s linear infinite;
+  --animate-pop: pop 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+
+  @keyframes fade-up { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes slide-in { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+  @keyframes shimmer { from { background-position: -200% 0; } to { background-position: 200% 0; } }
+  @keyframes pop { 0% { opacity: 0; transform: scale(0.96); } 100% { opacity: 1; transform: none; } }
 }
 
 html, body, #root { height: 100%; }
@@ -24,39 +39,48 @@ body { @apply bg-bg text-fg font-sans antialiased text-[13px]; }
 ::selection { background: #8b7cf655; }
 * { scrollbar-width: thin; scrollbar-color: #2a2f3a transparent; }
 
-@utility panel {
-  @apply bg-panel border border-line rounded-xl;
+/* Visible keyboard focus everywhere, never for mouse clicks. */
+:focus { outline: none; }
+:focus-visible:not([tabindex="-1"]) { outline: 2px solid var(--color-accent2); outline-offset: 2px; border-radius: 6px; }
+
+dialog::backdrop { background: rgb(5 6 8 / 0.7); backdrop-filter: blur(2px); }
+dialog[open] { animation: var(--animate-pop); }
+
+/* Respect users who ask for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
 }
-@utility panel-h {
-  @apply flex items-center justify-between px-4 py-3 border-b border-line font-medium;
-}
+
+@utility panel { @apply bg-panel border border-line rounded-xl; }
+@utility panel-h { @apply flex items-center justify-between gap-3 px-4 py-3 border-b border-line font-medium; }
 @utility btn {
-  @apply inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer;
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-semibold
+    transition-[background-color,border-color,color,transform,opacity] duration-150 ease-out
+    active:scale-[0.97] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100 cursor-pointer select-none;
 }
-@utility btn-primary {
-  @apply btn bg-accent text-bg hover:bg-accent2;
-}
-@utility btn-ghost {
-  @apply btn border border-line2 text-fg hover:bg-panel2;
-}
-@utility btn-ok {
-  @apply btn bg-ok/15 text-ok border border-ok/30 hover:bg-ok/25;
-}
-@utility btn-bad {
-  @apply btn bg-bad/10 text-bad border border-bad/30 hover:bg-bad/20;
-}
+@utility btn-primary { @apply btn bg-accent text-bg hover:bg-accent2; }
+@utility btn-ghost { @apply btn border border-line2 text-fg hover:bg-panel2 hover:border-[#3a404c]; }
+@utility btn-ok { @apply btn bg-ok text-[#06140e] hover:brightness-110; }
+@utility btn-bad { @apply btn bg-[#1b1f27] text-soft border border-line2 hover:bg-bad/15 hover:text-bad hover:border-bad/40; }
 @utility input {
-  @apply bg-panel2 border border-line2 rounded-lg px-2.5 py-1.5 text-[13px] text-fg outline-none focus:border-accent w-full;
+  @apply bg-panel2 border border-line2 rounded-lg px-2.5 py-2 text-[13px] text-fg w-full
+    transition-colors duration-150 hover:border-[#3a404c] focus-visible:border-accent placeholder:text-dim;
 }
-@utility label {
-  @apply text-[11px] uppercase tracking-wider text-dim font-medium;
+@utility label { @apply text-[11px] uppercase tracking-wider text-dim font-semibold; }
+@utility mono { @apply font-mono; }
+@utility th { @apply text-left text-[11px] uppercase tracking-wider text-dim font-semibold px-4 py-2.5 border-b border-line whitespace-nowrap; }
+@utility td { @apply px-4 py-2.5 border-b border-line/70; }
+@utility row-hover { @apply transition-colors duration-150 hover:bg-panel2/60; }
+@utility skeleton {
+  @apply rounded-md animate-shimmer;
+  background: linear-gradient(90deg, #161a21 0%, #1f232b 50%, #161a21 100%);
+  background-size: 200% 100%;
 }
-@utility mono {
-  @apply font-mono;
-}
-@utility th {
-  @apply text-left text-[11px] uppercase tracking-wider text-dim font-medium px-4 py-2.5 border-b border-line;
-}
-@utility td {
-  @apply px-4 py-2.5 border-b border-line/70;
+@utility sr-only-focusable {
+  @apply sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[100] focus:rounded-lg focus:bg-accent focus:px-3 focus:py-2 focus:text-bg focus:font-semibold;
 }
