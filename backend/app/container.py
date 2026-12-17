@@ -64,7 +64,8 @@ def make_gemini(cfg: RuntimeConfig, settings: Settings) -> GeminiProvider:
     return GeminiProvider(settings.gemini_api_key or "", cfg.gemini_model, settings.gemini_base_url,
                           timeout=cfg.llm_timeout_seconds, max_retries=settings.gemini_max_retries,
                           thinking_level=None if cfg.gemini_thinking_level == "off" else cfg.gemini_thinking_level,
-                          fallback_models=cfg.gemini_fallback_models)
+                          fallback_models=cfg.gemini_fallback_models, max_rpm=settings.gemini_max_rpm,
+                          max_quota_wait=settings.gemini_max_quota_wait_seconds)
 
 
 def planner_for(cfg: RuntimeConfig, settings: Settings, registry: ToolRegistry) -> Planner:

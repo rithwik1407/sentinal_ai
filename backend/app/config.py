@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     gemini_timeout_seconds: float = 25.0
     gemini_max_retries: int = 1
+    # Optional pacing for free-tier keys: max requests per minute per model (0 = no pacing).
+    gemini_max_rpm: int = 0
+    # Wait up to this many seconds when Google says "retry in N s"; longer waits switch to the fallback model.
+    gemini_max_quota_wait_seconds: float = 20.0
     llm_fallback_to_rule_based: bool = True
     # After this many failed model calls in one incident, the rest of the incident uses the playbook.
     llm_max_consecutive_failures: int = 1

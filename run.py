@@ -34,6 +34,8 @@ VENV = BACKEND / ".venv"
 IS_WINDOWS = os.name == "nt"
 MIN_PYTHON = (3, 12)
 MIN_NODE = 20
+REACH_TIMEOUT = 15   # seconds to reach Google's API (doctor)
+MODEL_TIMEOUT = 45   # seconds for one tiny model answer (doctor)
 
 
 # ------------------------------------------------------------------ output
@@ -314,7 +316,10 @@ def cmd_doctor(a) -> None:
         say("backend/.env present · Gemini key " + (f"set (…{key[-4:]})" if key else "not set (offline playbook will be used)"),
             "ok")
         if key:
-            check_gemini(key, values.get("GEMINI_MODEL") or "gemini-3.8-flash")
+            fallbacks = [m.strip() for m in (values.get("GEMINI_FALLBACK_MODELS") or "gemini-3.5-flash-lite").split(",")
+                         if m.strip()]
+            check_gemini(key, values.get("GEMINI_MODEL") or "gemini-3.8-flash", fallbacks,
+                         values.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta")
     else:
         say("backend/.env not created yet (created automatically on first run)", "warn")
     for port in (a.port, 5173):
@@ -333,35 +338,118 @@ def read_env(path: Path) -> dict[str, str]:
     return values
 
 
-def check_gemini(key: str, model: str) -> bool:
-    """One tiny real request, so a bad key or model shows up before you start the app."""
+def _gemini_request(url: str, key: str, body: dict | None, timeout: float):
+    """Returns (status, seconds, detail). status: 'ok', an HTTP code, 'timeout' or 'network'."""
     import json
     import urllib.error
     import urllib.request
 
-    gen: dict = {"thinkingConfig": {"thinkingLevel": "low"}} if model.startswith(("gemini-3", "gemini-4")) else {}
-    body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "Say OK."}]}], "generationConfig": gen}).encode()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "x-goog-api-key": key})
     started = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             r.read()
-        say(f"Gemini answered with {model} in {time.time() - started:.1f}s", "ok")
-        return True
+        return "ok", time.time() - started, ""
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
-        if exc.code == 400 and "API key not valid" in detail:
+        return exc.code, time.time() - started, exc.read().decode(errors="replace")
+    except TimeoutError:
+        return "timeout", time.time() - started, ""
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason):
+            return "timeout", time.time() - started, ""
+        return "network", time.time() - started, str(reason)
+    except OSError as exc:
+        return ("timeout" if "timed out" in str(exc) else "network"), time.time() - started, str(exc)
+
+
+def check_gemini(key: str, model: str, fallbacks: list[str] | None = None,
+                 base: str = "https://generativelanguage.googleapis.com/v1beta") -> bool:
+    """Step 1: can we reach Google's API at all (no model involved)? Step 2: does each model answer, and how fast?"""
+    base = base.rstrip("/")
+    status, secs, detail = _gemini_request(f"{base}/models?pageSize=1", key, None, REACH_TIMEOUT)
+    if status == "ok":
+        say(f"reached Google's Gemini API in {secs:.1f}s (network is fine)", "ok")
+    elif status == 400 and "API key not valid" in detail:
+        say("Gemini key is invalid. Create one at https://aistudio.google.com/apikey and update backend/.env", "err")
+        return False
+    elif status in (401, 403):
+        say(f"Google refused this key (HTTP {status}). Check the key and that the Gemini API is enabled for it.", "err")
+        return False
+    elif status in ("timeout", "network"):
+        say("Cannot reach generativelanguage.googleapis.com from this network"
+            + (f" ({detail})" if detail else f" (no answer in {REACH_TIMEOUT:.0f}s)") + ".", "err")
+        say("This is a network problem, not the app. Try: turn off VPN / proxy, pause antivirus web protection, "
+            "or switch to a mobile hotspot (college and office Wi-Fi often block it). Then run doctor again.", "warn")
+        say("Sentinel still works meanwhile: it falls back to the offline playbook automatically.", "info")
+        return False
+    else:
+        say(f"Google's API answered HTTP {status}: {detail[:160]}", "warn")
+
+    ok_any = False
+    working: list[str] = []
+    quota_hit: list[str] = []
+    for m in [model, *(fallbacks or [])]:
+        gen: dict = {"thinkingConfig": {"thinkingLevel": "low"}} if m.startswith(("gemini-3", "gemini-4")) else {}
+        body = {"contents": [{"role": "user", "parts": [{"text": "Say OK."}]}], "generationConfig": gen}
+        status, secs, detail = _gemini_request(f"{base}/models/{m}:generateContent", key, body, MODEL_TIMEOUT)
+        if status == "ok":
+            say(f"model {m} answered in {secs:.1f}s", "ok" if secs < 15 else "warn")
+            if secs >= 15:
+                say(f"{m} is slow right now; Sentinel will use the fallback model or the playbook when it times out.", "warn")
+            ok_any = True
+            working.append(m)
+        elif status == 404:
+            say(f"model {m} is not available to this key (404). Change GEMINI_MODEL / GEMINI_FALLBACK_MODELS.", "err")
+        elif status == 429:
+            kind, retry = quota_info(detail)
+            if kind == "per-day":
+                say(f"model {m}: daily free quota used up. It resets at midnight Pacific time (1:30 PM India time).", "warn")
+            elif kind == "per-minute":
+                say(f"model {m}: per-minute limit reached" + (f", retry in {retry:.0f}s" if retry else "")
+                    + ". Sentinel waits and retries this automatically.", "warn")
+            else:
+                say(f"model {m}: quota or rate limit reached (429).", "warn")
+            quota_hit.append(m)
+        elif status == 400 and "api key not valid" in detail.lower():
             say("Gemini key is invalid. Create one at https://aistudio.google.com/apikey and update backend/.env", "err")
-        elif exc.code == 404:
-            say(f"Gemini model '{model}' is not available to this key. Set GEMINI_MODEL in backend/.env", "err")
-        elif exc.code == 429:
-            say("Gemini quota or rate limit reached for this key. Wait a minute and try again.", "warn")
+            return False
+        elif status == "timeout":
+            say(f"model {m} did not answer within {MODEL_TIMEOUT:.0f}s (overloaded). Try another model as GEMINI_MODEL.", "err")
+        elif status == 400 and "location is not supported" in detail.lower():
+            say("Gemini API is not available in your region for this key.", "err")
+            return False
         else:
-            say(f"Gemini returned HTTP {exc.code}: {detail[:200]}", "err")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        say(f"Could not reach Gemini ({exc}). Check your internet connection, VPN or firewall.", "err")
-    return False
+            say(f"model {m}: HTTP {status} {detail[:160]}", "err")
+    if quota_hit:
+        say("See each model's free limits and what you have used at https://aistudio.google.com/rate-limit", "info")
+    if model not in working and working:
+        say(f"Tip: set GEMINI_MODEL={working[0]} in backend/.env to use a model that answered.", "info")
+    return ok_any
+
+
+def quota_info(body: str) -> tuple[str | None, float | None]:
+    """Read Google's 429 body: is it a per-day or per-minute limit, and how long to wait?"""
+    import json
+    import re
+
+    kind = retry = None
+    try:
+        err = json.loads(body).get("error", {})
+    except (ValueError, AttributeError):
+        err = {}
+    text = json.dumps(err)
+    if "PerDay" in text or "per day" in text.lower():
+        kind = "per-day"
+    elif "PerMinute" in text or "per minute" in text.lower():
+        kind = "per-minute"
+    for d in err.get("details", []) if isinstance(err, dict) else []:
+        if isinstance(d, dict) and d.get("retryDelay"):
+            m = re.match(r"([0-9.]+)s", str(d["retryDelay"]))
+            if m:
+                retry = float(m.group(1))
+    return kind, retry
 
 
 def _wait(procs: list[subprocess.Popen]) -> None:

@@ -117,7 +117,11 @@ Sentinel is built so a slow or broken model never stalls an incident:
   (`GEMINI_FALLBACK_MODELS`) is tried instead;
 * if the model still fails, the rule-based playbook finishes that incident (`LLM_MAX_CONSECUTIVE_FAILURES=1`),
   and Live execution shows a notice saying so;
-* Live execution shows "model is thinking… Ns" while a request is in flight.
+* Live execution shows "model is thinking… Ns" while a request is in flight;
+* free-tier limits: on a per-minute limit Sentinel waits the few seconds Google asks for; a used-up daily
+  quota switches to the fallback model. One incident makes about 10 model calls, so on a free key you can
+  also set `GEMINI_MAX_RPM` (see your limits at https://aistudio.google.com/rate-limit). Daily quotas reset
+  at midnight Pacific time.
 
 Settings saved on the Settings page are stored in the database and take priority over `.env`.
 

@@ -192,3 +192,74 @@ def test_new_settings_validated(make_container):
     assert ok.status_code == 200 and ok.json()["config"]["llm_timeout_seconds"] == 20
     assert tc.put("/api/settings", json={"gemini_thinking_level": "turbo"}).status_code == 422
     assert tc.put("/api/settings", json={"gemini_fallback_models": ["bad model!"]}).status_code == 422
+
+
+def _quota_body(quota_id: str, retry: str | None) -> str:
+    details = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                                "quotaId": quota_id}]}]
+    if retry:
+        details.append({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry})
+    return json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "You exceeded your current quota",
+                                 "details": details}})
+
+
+def test_per_minute_limit_waits_as_google_asks_then_succeeds():
+    calls, waits = [], []
+
+    def h(req):
+        calls.append(req.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429, text=_quota_body("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "7s"))
+        return httpx.Response(200, json=OK)
+
+    p = GeminiProvider("k", "gemini-3.8-flash", client=httpx.Client(transport=httpx.MockTransport(h)),
+                       sleep=waits.append, max_retries=0, fallback_models=["gemini-3.5-flash-lite"])
+    p.generate(system="s", prompt="p")
+    assert waits == [7.0] and len(calls) == 2 and p.last_model_used == "gemini-3.8-flash"
+
+
+def test_long_wait_or_daily_quota_switches_to_fallback_model():
+    for quota_id, retry in [("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "45s"),
+                            ("GenerateRequestsPerDayPerProjectPerModel-FreeTier", None)]:
+        waits = []
+
+        def h(req, quota_id=quota_id, retry=retry):
+            if "gemini-3.8-flash" in req.url.path:
+                return httpx.Response(429, text=_quota_body(quota_id, retry))
+            return httpx.Response(200, json=OK)
+
+        p = GeminiProvider("k", "gemini-3.8-flash", client=httpx.Client(transport=httpx.MockTransport(h)),
+                           sleep=waits.append, fallback_models=["gemini-3.5-flash-lite"])
+        p.generate(system="s", prompt="p")
+        assert p.last_model_used == "gemini-3.5-flash-lite" and waits == []
+
+
+def test_daily_quota_message_is_clear():
+    def h(req):
+        return httpx.Response(429, text=_quota_body("GenerateRequestsPerDayPerProjectPerModel-FreeTier", None))
+
+    with pytest.raises(LLMError) as e:
+        provider(h).generate(system="s", prompt="p")
+    assert "daily free quota" in str(e.value) and "midnight Pacific" in str(e.value)
+
+
+def test_pacer_spaces_requests_per_model():
+    from app.llm.gemini import _Pacer
+    pacer, waits = _Pacer(), []
+    for _ in range(3):
+        pacer.wait("m", 30, waits.append)  # 30 rpm -> 2s apart
+    assert waits[0] == pytest.approx(2.0, abs=0.1) and waits[1] == pytest.approx(4.0, abs=0.1)
+    pacer.wait("other-model", 30, waits.append)
+    assert len(waits) == 2  # separate budget per model
+
+
+def test_doctor_reads_quota_type():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("launcher", Path(__file__).resolve().parents[2] / "run.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    assert launcher.quota_info(_quota_body("GenerateRequestsPerDayPerProjectPerModel-FreeTier", None)) == ("per-day", None)
+    assert launcher.quota_info(_quota_body("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "12s")) == ("per-minute", 12.0)
+    assert launcher.quota_info("not json") == (None, None)
