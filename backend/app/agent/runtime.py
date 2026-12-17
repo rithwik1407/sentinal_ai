@@ -97,29 +97,47 @@ class AgentRuntime:
         return state
 
     # =================================================================== phases
-    def _plan(self, state: IncidentState, planner: Planner, cfg: RuntimeConfig) -> list[str]:
-        try:
-            return planner.create_plan(state)
-        except LLMError as exc:
-            if not cfg.llm_fallback_to_rule_based:
-                raise
-            self._event(state, "llm_error", f"Planner model call failed, using playbook plan: {exc}",
-                        {"error": str(exc)})
-            return self.fallback.create_plan(state)
+    def _ask_model(self, state: IncidentState, planner: Planner, cfg: RuntimeConfig, what: str, model_fn, fallback_fn):
+        """Call the model with fail-fast behaviour. Returns (result, used_model).
 
-    def _decide(self, planner: Planner, state: IncidentState, tools, round_calls, round_iter, cfg) -> Decision:
-        before = state.llm.model_copy()
+        If the call fails, the playbook answers this step. After `llm_max_consecutive_failures` failures the
+        model is switched off for the rest of the incident, so a slow or broken API never stalls a run."""
+        if isinstance(planner, RuleBasedPlanner) or state.llm_disabled:
+            return fallback_fn(), False
+        self._event(state, "llm_request", f"Asking {planner.model or planner.name} to {what}",
+                    {"model": planner.model, "what": what})
         try:
-            decision = planner.next_action(state, tools, round_calls, round_iter, cfg.max_iterations)
+            result = model_fn()
         except LLMError as exc:
             self.metrics.llm_error()
             if not cfg.llm_fallback_to_rule_based:
                 raise
-            self._event(state, "llm_error", f"Model call failed, playbook used for this step: {exc}",
-                        {"error": str(exc)})
-            state.notes.append("A model call failed; the rule-based playbook decided one step.")
-            return self.fallback.next_action(state, tools, round_calls, round_iter, cfg.max_iterations)
-        if state.llm.calls > before.calls:
+            state.llm_failures += 1
+            disable = state.llm_failures >= cfg.llm_max_consecutive_failures
+            msg = (f"Model call failed ({what}): {exc}. "
+                   + ("Switched this incident to the playbook so it keeps moving." if disable
+                      else "The playbook decided this step."))
+            self._event(state, "llm_error", msg, {"error": str(exc), "model_disabled": disable})
+            if disable:
+                state.llm_disabled = True
+                state.notes.append(f"The model was unavailable ({exc}); the rule-based playbook finished this incident.")
+            self._save(state)
+            return fallback_fn(), False
+        state.llm_failures = 0
+        return result, True
+
+    def _plan(self, state: IncidentState, planner: Planner, cfg: RuntimeConfig) -> list[str]:
+        plan, _ = self._ask_model(state, planner, cfg, "write an investigation plan",
+                                  lambda: planner.create_plan(state), lambda: self.fallback.create_plan(state))
+        return plan
+
+    def _decide(self, planner: Planner, state: IncidentState, tools, round_calls, round_iter, cfg) -> Decision:
+        before = state.llm.model_copy()
+        decision, used_model = self._ask_model(
+            state, planner, cfg, "choose the next step",
+            lambda: planner.next_action(state, tools, round_calls, round_iter, cfg.max_iterations),
+            lambda: self.fallback.next_action(state, tools, round_calls, round_iter, cfg.max_iterations))
+        if used_model and state.llm.calls > before.calls:
             p = state.llm.prompt_tokens - before.prompt_tokens
             c = state.llm.completion_tokens - before.completion_tokens
             self.metrics.llm_call(planner.name, state.llm.last_latency_ms / 1000, p, c)
@@ -176,13 +194,9 @@ class AgentRuntime:
 
         if decision is None or decision.kind != "conclude":
             round_calls = state.tool_history[round_start:]
-            try:
-                decision = planner.conclude(state, round_calls)
-            except LLMError as exc:
-                if not cfg.llm_fallback_to_rule_based:
-                    raise
-                self._event(state, "llm_error", f"Conclusion model call failed, using playbook: {exc}", {})
-                decision = self.fallback.conclude(state, round_calls)
+            decision, _ = self._ask_model(state, planner, cfg, "conclude the investigation",
+                                          lambda: planner.conclude(state, round_calls),
+                                          lambda: self.fallback.conclude(state, round_calls))
             if decision.kind != "conclude":
                 decision = self.fallback.conclude(state, round_calls)
         return decision

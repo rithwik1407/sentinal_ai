@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.simulator.faults import FaultType
 
@@ -134,6 +134,11 @@ class SettingsPatch(BaseModel):
     llm_provider: Literal["auto", "gemini", "rule_based"] | None = None
     gemini_model: str | None = Field(default=None, max_length=64, pattern=r"^[a-zA-Z0-9.\-]+$")
     llm_fallback_to_rule_based: bool | None = None
+    gemini_fallback_models: list[Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9.\-]{3,64}$")]] | None = \
+        Field(default=None, max_length=5)
+    gemini_thinking_level: Literal["off", "minimal", "low", "medium", "high"] | None = None
+    llm_timeout_seconds: float | None = Field(default=None, ge=5, le=120)
+    llm_max_consecutive_failures: int | None = Field(default=None, ge=1, le=10)
     max_iterations: int | None = Field(default=None, ge=1, le=50)
     max_tool_retries: int | None = Field(default=None, ge=0, le=5)
     max_remediation_attempts: int | None = Field(default=None, ge=1, le=5)

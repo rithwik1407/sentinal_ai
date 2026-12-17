@@ -13,8 +13,12 @@ from app.config import Settings
 
 class RuntimeConfig(BaseModel):
     llm_provider: Literal["auto", "gemini", "rule_based"] = "auto"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.8-flash"
+    gemini_fallback_models: list[str] = Field(default_factory=lambda: ["gemini-3.5-flash-lite"])
+    gemini_thinking_level: Literal["off", "minimal", "low", "medium", "high"] = "low"
+    llm_timeout_seconds: float = Field(default=25.0, ge=5, le=120)
     llm_fallback_to_rule_based: bool = True
+    llm_max_consecutive_failures: int = Field(default=1, ge=1, le=10)
     max_iterations: int = Field(default=12, ge=1, le=50)
     max_tool_retries: int = Field(default=2, ge=0, le=5)
     max_remediation_attempts: int = Field(default=2, ge=1, le=5)
@@ -32,6 +36,11 @@ class RuntimeConfig(BaseModel):
     def from_settings(cls, s: Settings) -> RuntimeConfig:
         return cls(llm_provider=s.llm_provider if s.llm_provider in ("auto", "gemini", "rule_based") else "auto",
                    gemini_model=s.gemini_model, llm_fallback_to_rule_based=s.llm_fallback_to_rule_based,
+                   gemini_fallback_models=[m.strip() for m in s.gemini_fallback_models.split(",") if m.strip()],
+                   gemini_thinking_level=s.gemini_thinking_level if s.gemini_thinking_level in
+                   ("off", "minimal", "low", "medium", "high") else "low",
+                   llm_timeout_seconds=s.gemini_timeout_seconds,
+                   llm_max_consecutive_failures=s.llm_max_consecutive_failures,
                    max_iterations=s.max_iterations, max_tool_retries=s.max_tool_retries,
                    max_remediation_attempts=s.max_remediation_attempts,
                    max_consecutive_blocked_calls=s.max_consecutive_blocked_calls,

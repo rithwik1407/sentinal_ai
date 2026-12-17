@@ -27,7 +27,7 @@ export interface IncidentState {
   tool_history: ToolCallRecord[]; hypotheses: Hypothesis[]; root_cause: string | null; initial_root_cause: string | null;
   summary: string | null; remediation_plan: PlanStep[]; attempted_remediations: Record<string, unknown>[];
   remediation_attempts: number; pending_approval_id: string | null; verification: Verification | null;
-  notes: string[]; llm: LLMUsage; provider: string; blocked_calls: number; retries: number;
+  notes: string[]; llm: LLMUsage; provider: string; blocked_calls: number; retries: number; llm_disabled?: boolean;
   started_at: number | null; finished_at: number | null;
 }
 
@@ -88,13 +88,19 @@ export interface LogEntry { ts: number; service: string; level: string; message:
 
 export interface RuntimeConfig {
   llm_provider: "auto" | "gemini" | "rule_based"; gemini_model: string; llm_fallback_to_rule_based: boolean;
+  gemini_fallback_models: string[]; gemini_thinking_level: "off" | "minimal" | "low" | "medium" | "high";
+  llm_timeout_seconds: number; llm_max_consecutive_failures: number;
   max_iterations: number; max_tool_retries: number; max_remediation_attempts: number;
   max_consecutive_blocked_calls: number; verification_checks: number; verification_interval_seconds: number;
   verification_settle_seconds: number; incident_timeout_seconds: number; auto_detect_incidents: boolean;
   auto_investigate: boolean; sim_tool_failure_rate: number; disabled_tools: string[];
 }
 export interface SettingsInfo {
-  config: RuntimeConfig; effective_provider: string; gemini_key_configured: boolean; database: string; redis: boolean; tools: string[];
+  config: RuntimeConfig; effective_provider: string; gemini_key_configured: boolean; gemini_key_hint: string | null; database: string; redis: boolean; tools: string[];
+}
+export interface LlmTest {
+  ok: boolean; provider: string; configured_model: string; model?: string; latency_ms?: number; reply?: string;
+  error?: string; note?: string | null; thinking_level: string; fallback_models: string[];
 }
 export interface AuditEntry { id: number; actor: string; action: string; target: string; details: Record<string, unknown>; created_at: string }
 
@@ -164,6 +170,7 @@ export const api = {
   report: (id: string) => request<Report>("GET", `/api/reports/${id}`),
   settings: () => request<SettingsInfo>("GET", "/api/settings"),
   updateSettings: (patch: Partial<RuntimeConfig>) => request<SettingsInfo>("PUT", "/api/settings", patch),
+  testLlm: () => request<LlmTest>("POST", "/api/settings/test-llm"),
   audit: () => request<AuditEntry[]>("GET", "/api/audit?limit=60"),
   evalRuns: () => request<EvalRun[]>("GET", "/api/evaluation/runs"),
   evalRun: (id: string) => request<EvalRun>("GET", `/api/evaluation/runs/${id}`),

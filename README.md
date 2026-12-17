@@ -104,6 +104,23 @@ Set `GEMINI_API_KEY` in `.env` (from Google AI Studio). With `LLM_PROVIDER=auto`
 switches to Gemini automatically. The model is configurable (`GEMINI_MODEL`, or on the Settings page).
 Without a key everything still works with the offline playbook.
 
+### If Gemini is slow or failing
+
+Run `python run.py doctor`: it sends one tiny request with your key and tells you whether the key is
+invalid, the model is unavailable, the quota is used up, or the network is blocked. In the dashboard,
+**Settings → Test connection** does the same through the running server.
+
+Sentinel is built so a slow or broken model never stalls an incident:
+
+* short thinking (`GEMINI_THINKING_LEVEL=low`) and Gemini 3's default temperature, for fast answers;
+* a per-call timeout (`GEMINI_TIMEOUT_SECONDS=25`); a slow model is not retried, the fallback model
+  (`GEMINI_FALLBACK_MODELS`) is tried instead;
+* if the model still fails, the rule-based playbook finishes that incident (`LLM_MAX_CONSECUTIVE_FAILURES=1`),
+  and Live execution shows a notice saying so;
+* Live execution shows "model is thinking… Ns" while a request is in flight.
+
+Settings saved on the Settings page are stored in the database and take priority over `.env`.
+
 ## API
 
 | Method | Path | Purpose |

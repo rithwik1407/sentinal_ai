@@ -98,6 +98,8 @@ class IncidentState(BaseModel):
     llm: LLMUsage = Field(default_factory=LLMUsage)
     provider: str = "rule_based"
     blocked_calls: int = 0
+    llm_failures: int = 0
+    llm_disabled: bool = False
     retries: int = 0
     started_at: float | None = None
     finished_at: float | None = None

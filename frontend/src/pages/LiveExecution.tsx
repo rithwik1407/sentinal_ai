@@ -49,10 +49,15 @@ function LiveView({ id, options }: { id: string; options: { id: string; title: s
   const view = useMemo(() => {
     const cards: ToolCardData[] = [];
     let phase = "", lastLatency = 0;
+    let thinking: { since: number; what: string; model: string } | null = null;
+    let modelOff: string | null = null;
     const reasoning: TimelineEvent[] = [], checks: VerificationCheck[] = [], errors: TimelineEvent[] = [];
     for (const e of events) {
       const d = e.data;
       if (e.type === "phase_changed") phase = d.phase;
+      if (e.type === "llm_request") thinking = { since: new Date(e.created_at).getTime(), what: d.what, model: d.model };
+      if (["llm_decision", "llm_error", "tool_started", "tool_blocked", "invalid_decision", "plan_created", "hypotheses"].includes(e.type)) thinking = null;
+      if (e.type === "llm_error" && d.model_disabled) modelOff = d.error;
       if (e.type === "tool_started" && d.tool !== "generate_incident_report")
         cards.push({ key: e.id, index: cards.length + 1, tool: d.tool, args: d.args, reasoning: d.reasoning, state: "running", elapsed: 0, risk: d.tool?.startsWith("get_") || d.tool?.startsWith("inspect") ? "low" : "high", startedAt: new Date(e.created_at).getTime() } as ToolCardData & { startedAt: number });
       if ((e.type === "tool_completed" || e.type === "tool_failed") && d.tool !== "generate_incident_report") {
@@ -64,10 +69,10 @@ function LiveView({ id, options }: { id: string; options: { id: string; title: s
       if (e.type === "tool_blocked")
         cards.push({ key: e.id, index: cards.length + 1, tool: d.tool, args: d.args, state: "blocked", error: d.reason, risk: "low" });
       if (e.type === "llm_decision") { reasoning.push(e); lastLatency = d.latency_ms ?? lastLatency; }
-      if (["llm_error", "error", "invalid_decision", "remediation_failed"].includes(e.type)) errors.push(e);
+      if (["error", "invalid_decision", "remediation_failed"].includes(e.type) || (e.type === "llm_error" && !d.model_disabled)) errors.push(e);
       if (e.type === "verification_check") checks.push(d as VerificationCheck);
     }
-    return { cards, phase, reasoning, checks, errors, lastLatency };
+    return { cards, phase, reasoning, checks, errors, lastLatency, thinking, modelOff };
   }, [events]);
 
   // Screen-reader announcements for the moments that matter (not every tool call).
@@ -134,6 +139,12 @@ function LiveView({ id, options }: { id: string; options: { id: string; title: s
         </div>
       </div>
 
+      {view.modelOff && (
+        <div role="status" className="mb-4 rounded-xl border border-[#4a3a12] bg-warn/5 px-4 py-3 animate-fade-in">
+          <div className="font-semibold text-warn">The model was unavailable, so the rule-based playbook took over this incident</div>
+          <div className="mt-0.5 text-muted">{view.modelOff.replace(/\.$/, "")}. Use <Link className="text-accent2 underline underline-offset-2" to="/settings">Settings → Test connection</Link> to check the key and model.</div>
+        </div>
+      )}
       {inc?.status === "queued" && <div className="mb-4"><button type="button" className="btn-primary" onClick={start}><Play aria-hidden className="h-4 w-4" />Start agent</button></div>}
       {pending.map((a) => <div key={a.id} className="mb-4"><ApprovalCard a={a} onDone={refresh} showIncident={false} /></div>)}
 
@@ -188,13 +199,13 @@ function LiveView({ id, options }: { id: string; options: { id: string; title: s
             <dl>
               {([
                 ["Step", `${Math.min(st?.iteration ?? 0, maxIter)} / ${maxIter}`],
-                ["Tool being called", current?.tool ?? "—"],
+                ["Tool being called", current?.tool ?? (view.thinking ? "— (model thinking)" : "—")],
                 ["Tool calls", `${completed}${(st?.blocked_calls ?? 0) ? ` (+${st?.blocked_calls} blocked)` : ""}`],
                 ["Retries", String(st?.retries ?? 0)],
                 ["Tokens", ((st?.llm.prompt_tokens ?? 0) + (st?.llm.completion_tokens ?? 0)).toLocaleString()],
                 ["Model latency", view.lastLatency || st?.llm.last_latency_ms ? `${Math.round(view.lastLatency || st!.llm.last_latency_ms)} ms` : "—"],
                 ["Elapsed", elapsed !== null ? `${elapsed.toFixed(1)} s` : "—"],
-                ["Planner", st?.provider ?? "—"],
+                ["Planner", st?.llm_disabled ? "playbook (model unavailable)" : st?.provider ?? "—"],
               ] as const).map(([k, v]) => (
                 <div key={k} className="flex items-center justify-between gap-3 border-b border-line/70 px-[14px] py-[9px] last:border-0">
                   <dt className="text-muted">{k}</dt><dd className="mono truncate text-right">{v}</dd>
@@ -207,7 +218,13 @@ function LiveView({ id, options }: { id: string; options: { id: string; title: s
             <div className="mt-2 space-y-2 text-[13px] leading-[1.55]">
               {(view.reasoning.length ? view.reasoning.slice(-3).map((e) => <p key={e.id} className="animate-fade-in">{e.message}</p>)
                 : view.cards.filter((c) => c.reasoning && c.reasoning !== "verification").slice(-2).map((c) => <p key={c.key} className="animate-fade-in"><span className="mono text-accent2">{c.tool}</span>: {c.reasoning}</p>))}
-              {!view.cards.length && <p className="text-muted">Waiting for the first step…</p>}
+              {view.thinking && !isTerminal(phase) && (
+                <p role="status" className="flex items-center gap-2 rounded-md bg-accent/10 px-2 py-1.5 text-accent2 animate-fade-in">
+                  <Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />
+                  {view.thinking.model} is thinking ({view.thinking.what}) · {Math.max(0, now - view.thinking.since / 1000).toFixed(1)}s
+                </p>
+              )}
+              {!view.cards.length && !view.thinking && <p className="text-muted">Waiting for the first step…</p>}
               {st?.hypotheses[0] && <p className="rounded-md bg-bad/10 px-2 py-1.5 text-bad">Top hypothesis: {causeLabel(st.hypotheses[0].cause)} ({Math.round(st.hypotheses[0].confidence * 100)}%)</p>}
             </div>
           </section>

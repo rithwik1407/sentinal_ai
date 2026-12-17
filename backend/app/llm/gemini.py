@@ -1,8 +1,19 @@
-"""Google Gemini provider (REST API, structured function calling)."""
+"""Google Gemini provider (REST generateContent, structured function calling).
+
+Built to fail fast and degrade gracefully:
+* thinking is kept short (`thinkingLevel: low` on Gemini 3, a small `thinkingBudget` on 2.5),
+  which is the main driver of latency;
+* Gemini 3 runs at its default temperature (Google advises against lowering it);
+* each attempt has a short timeout, timeouts are not retried on the same model, and an optional
+  list of fallback models is tried next;
+* if a model rejects the thinking settings, the request is repeated once without them;
+* errors are classified into clear, actionable messages.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
@@ -10,67 +21,145 @@ import httpx
 
 from app.llm.base import FunctionCall, LLMError, LLMProvider, LLMResponse
 
+log = logging.getLogger("sentinel.gemini")
+
+THINKING_LEVELS = ("minimal", "low", "medium", "high")
+THINKING_BUDGETS = {"minimal": 0, "low": 512, "medium": 2048, "high": 8192}  # Gemini 2.5 equivalent
+
+
+def is_gemini3(model: str) -> bool:
+    return model.startswith("gemini-3") or model.startswith("gemini-4")
+
+
+def explain_http_error(status: int, body: str, model: str) -> tuple[str, bool]:
+    """Turn a Gemini error response into (message, retryable)."""
+    text = body.lower()
+    if status == 400 and ("api key not valid" in text or "api_key_invalid" in text):
+        return "Gemini API key is invalid. Create a new key at https://aistudio.google.com/apikey and update GEMINI_API_KEY.", False
+    if status in (401, 403):
+        return f"Gemini refused the request (HTTP {status}): the key has no access to this API or model.", False
+    if status == 404:
+        return f"Gemini model '{model}' was not found or is not available to this key. Check GEMINI_MODEL.", False
+    if status == 429:
+        return "Gemini rate limit or quota exceeded for this key. Wait a minute or use a lower-traffic model.", True
+    if status >= 500:
+        return f"Gemini service error (HTTP {status}). Usually temporary.", True
+    return f"Gemini HTTP {status}: {body[:240]}", False
+
 
 class GeminiProvider(LLMProvider):
     name = "gemini"
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash",
+    def __init__(self, api_key: str, model: str = "gemini-3.8-flash",
                  base_url: str = "https://generativelanguage.googleapis.com/v1beta",
-                 timeout: float = 45.0, max_retries: int = 2, client: httpx.Client | None = None) -> None:
+                 timeout: float = 25.0, max_retries: int = 1, client: httpx.Client | None = None,
+                 thinking_level: str | None = "low", fallback_models: list[str] | None = None,
+                 sleep=time.sleep) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for the Gemini provider")
-        self.api_key = api_key
-        self.model = model
+        self.api_key = api_key.strip()
+        self.model = model.strip()
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
-        self._client = client or httpx.Client(timeout=timeout)
+        self.thinking_level = thinking_level if thinking_level in THINKING_LEVELS else None
+        self.fallback_models = [m.strip() for m in (fallback_models or []) if m.strip() and m.strip() != self.model]
+        self._sleep = sleep
+        self._client = client or httpx.Client(timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)))
+        self._no_thinking: set[str] = set()  # models that rejected the thinking settings
+        self.last_model_used: str | None = None
 
+    # ------------------------------------------------------------------ public
     def generate(self, *, system: str, prompt: str, functions: list[dict[str, Any]] | None = None,
                  allowed_functions: list[str] | None = None, response_schema: dict[str, Any] | None = None,
                  temperature: float = 0.1) -> LLMResponse:
+        errors: list[str] = []
+        for model in [self.model, *self.fallback_models]:
+            try:
+                resp = self._generate_with(model, system, prompt, functions, allowed_functions, response_schema,
+                                           temperature)
+                if model != self.model:
+                    log.warning("Gemini answered with fallback model %s", model)
+                self.last_model_used = model
+                return resp
+            except LLMError as exc:
+                errors.append(f"{model}: {exc}")
+                if not exc.retryable and "not found" not in str(exc):
+                    # invalid key / permission problems affect every model: do not try the others
+                    raise LLMError(str(exc), retryable=False) from exc
+        raise LLMError(" | ".join(errors), retryable=True)
+
+    def ping(self) -> dict[str, Any]:
+        """Small real request used by the connection test."""
+        started = time.perf_counter()
+        resp = self.generate(system="Reply with the single word OK.", prompt="Say OK.")
+        return {"ok": True, "model": self.last_model_used, "latency_ms": round((time.perf_counter() - started) * 1000),
+                "reply": (resp.text or "").strip()[:40], "prompt_tokens": resp.prompt_tokens,
+                "completion_tokens": resp.completion_tokens}
+
+    # ----------------------------------------------------------------- request
+    def _body(self, model: str, system: str, prompt: str, functions, allowed, schema, temperature,
+              with_thinking: bool) -> dict[str, Any]:
+        gen: dict[str, Any] = {}
+        if not is_gemini3(model):
+            gen["temperature"] = temperature  # Gemini 3: keep the default (1.0), as Google recommends
+        if with_thinking and self.thinking_level:
+            if is_gemini3(model):
+                gen["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+            elif model.startswith("gemini-2.5"):
+                gen["thinkingConfig"] = {"thinkingBudget": THINKING_BUDGETS[self.thinking_level]}
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": temperature},
+            "generationConfig": gen,
         }
         if functions:
             body["tools"] = [{"functionDeclarations": functions}]
             cfg: dict[str, Any] = {"mode": "ANY"}
-            if allowed_functions:
-                cfg["allowedFunctionNames"] = allowed_functions
+            if allowed:
+                cfg["allowedFunctionNames"] = allowed
             body["toolConfig"] = {"functionCallingConfig": cfg}
-        if response_schema:
-            body["generationConfig"]["responseMimeType"] = "application/json"
-            body["generationConfig"]["responseSchema"] = response_schema
+        if schema:
+            gen["responseMimeType"] = "application/json"
+            gen["responseSchema"] = schema
+        return body
 
-        url = f"{self.base_url}/models/{self.model}:generateContent"
-        last_error: LLMError | None = None
+    def _generate_with(self, model, system, prompt, functions, allowed, schema, temperature) -> LLMResponse:
+        url = f"{self.base_url}/models/{model}:generateContent"
+        last: LLMError | None = None
         for attempt in range(self.max_retries + 1):
+            with_thinking = model not in self._no_thinking
+            body = self._body(model, system, prompt, functions, allowed, schema, temperature, with_thinking)
             started = time.perf_counter()
             try:
                 resp = self._client.post(url, json=body, headers={"x-goog-api-key": self.api_key})
+            except httpx.TimeoutException:
+                # A slow model will usually be slow again: move on to the fallback model instead of retrying.
+                raise LLMError(f"Gemini did not answer within {self._client.timeout.read:.0f}s", retryable=True) from None
             except httpx.HTTPError as exc:
-                last_error = LLMError(f"Gemini request failed: {exc}", retryable=True)
+                last = LLMError(f"could not reach Gemini: {exc}", retryable=True)
             else:
                 latency = (time.perf_counter() - started) * 1000
                 if resp.status_code == 200:
                     return self._parse(resp.json(), latency)
-                retryable = resp.status_code in (429, 500, 502, 503, 504)
-                detail = resp.text[:300]
-                last_error = LLMError(f"Gemini HTTP {resp.status_code}: {detail}", retryable=retryable)
+                if resp.status_code == 400 and with_thinking and "thinking" in resp.text.lower():
+                    log.warning("model %s rejected thinking settings; retrying without them", model)
+                    self._no_thinking.add(model)
+                    continue
+                msg, retryable = explain_http_error(resp.status_code, resp.text, model)
+                last = LLMError(msg, retryable=retryable)
                 if not retryable:
-                    raise last_error
+                    raise last
             if attempt < self.max_retries:
-                time.sleep(min(8.0, 1.0 * 2 ** attempt))
-        assert last_error is not None
-        raise last_error
+                self._sleep(min(4.0, 1.0 * 2 ** attempt))
+        assert last is not None
+        raise last
 
     @staticmethod
     def _parse(data: dict[str, Any], latency_ms: float) -> LLMResponse:
         candidates = data.get("candidates") or []
         if not candidates:
             reason = (data.get("promptFeedback") or {}).get("blockReason", "no candidates")
-            raise LLMError(f"Gemini returned no candidates ({reason})")
+            raise LLMError(f"Gemini returned no answer ({reason})", retryable=True)
         parts = (candidates[0].get("content") or {}).get("parts") or []
         texts, calls = [], []
         for part in parts:

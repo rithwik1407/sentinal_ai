@@ -29,11 +29,12 @@ from app.api.schemas import (
     TriggerIn,
 )
 from app.api.security import actor_from
-from app.container import Container, provider_name
+from app.container import Container, make_gemini, provider_name
 from app.database.models import EvaluationRun
 from app.database.session import session_scope
 from app.incidents.repository import NotFoundError
 from app.incidents.service import InvalidTransition
+from app.llm.base import LLMError
 from app.simulator.environment import SERVICES, SimulatorError
 from app.simulator.faults import FAULT_CATALOG
 
@@ -296,6 +297,7 @@ def get_settings(c: Container = Depends(container)):
     cfg = c.config.get()
     return {"config": cfg.model_dump(), "effective_provider": provider_name(cfg, c.settings),
             "gemini_key_configured": bool(c.settings.gemini_api_key),
+            "gemini_key_hint": (f"…{c.settings.gemini_api_key[-4:]}" if c.settings.gemini_api_key else None),
             "database": c.settings.database_url.split("://")[0], "redis": bool(c.settings.redis_url),
             "tools": [t.name for t in c.registry.all()]}
 
@@ -310,6 +312,26 @@ def update_settings(patch: SettingsPatch, x_actor: str | None = Header(default=N
     c.config.update(values)
     c.repo.audit(actor_from(x_actor), "settings.update", "runtime_config", values)
     return get_settings(c)
+
+
+@router.post("/settings/test-llm", tags=["settings"])
+def test_llm(c: Container = Depends(container)):
+    """Make one small real request to the configured model and report latency or a clear error."""
+    cfg = c.config.get()
+    base = {"provider": provider_name(cfg, c.settings), "configured_model": cfg.gemini_model,
+            "fallback_models": cfg.gemini_fallback_models, "thinking_level": cfg.gemini_thinking_level}
+    if not c.settings.gemini_api_key:
+        return {**base, "ok": False, "error": "GEMINI_API_KEY is not set in backend/.env (restart after adding it)."}
+    factory = c.extras.get("gemini_factory", make_gemini)
+    try:
+        result = factory(cfg, c.settings).ping()
+    except LLMError as exc:
+        return {**base, "ok": False, "error": str(exc)}
+    except Exception as exc:  # network/config problems must still produce a readable answer
+        return {**base, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    used = result.get("model")
+    note = (f"Main model did not answer; the fallback {used} did." if used and used != cfg.gemini_model else None)
+    return {**base, **result, "note": note}
 
 
 @router.get("/audit", tags=["settings"])

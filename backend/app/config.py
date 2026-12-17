@@ -31,10 +31,17 @@ class Settings(BaseSettings):
     # LLM provider: "auto" uses Gemini when a key is configured, else the rule-based planner.
     llm_provider: str = "auto"
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.8-flash"
+    # Comma-separated models tried in order if the main one times out or is unavailable.
+    gemini_fallback_models: str = "gemini-3.5-flash-lite"
+    # minimal | low | medium | high | off. Lower is much faster; "low" is plenty for tool selection.
+    gemini_thinking_level: str = "low"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
-    gemini_timeout_seconds: float = 45.0
+    gemini_timeout_seconds: float = 25.0
+    gemini_max_retries: int = 1
     llm_fallback_to_rule_based: bool = True
+    # After this many failed model calls in one incident, the rest of the incident uses the playbook.
+    llm_max_consecutive_failures: int = 1
     # Optional pricing (USD per 1M tokens) so evaluation can report cost.
     llm_input_price_per_mtok: float | None = None
     llm_output_price_per_mtok: float | None = None

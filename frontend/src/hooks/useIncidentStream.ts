@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type TimelineEvent } from "../services/api";
 
 const EVENT_TYPES = [
-  "incident_created", "phase_changed", "plan_created", "llm_decision", "llm_error", "invalid_decision",
+  "incident_created", "phase_changed", "plan_created", "llm_request", "llm_decision", "llm_error", "invalid_decision",
   "tool_started", "tool_completed", "tool_failed", "tool_blocked", "limit_reached", "hypotheses",
   "remediation_plan", "approval_requested", "approval_decided", "remediation_executed", "remediation_failed",
   "verification_check", "verification_result", "reinvestigating", "report_generated", "error",

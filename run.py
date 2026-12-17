@@ -309,15 +309,59 @@ def cmd_doctor(a) -> None:
         "ok" if (FRONTEND / "dist" / "index.html").exists() else "warn")
     env = BACKEND / ".env"
     if env.exists():
-        text = env.read_text()
-        has_key = any(line.startswith("GEMINI_API_KEY=") and line.strip() != "GEMINI_API_KEY=" for line in text.splitlines())
-        say("backend/.env present · Gemini key " + ("set" if has_key else "not set (offline playbook will be used)"), "ok")
+        values = read_env(env)
+        key = values.get("GEMINI_API_KEY", "")
+        say("backend/.env present · Gemini key " + (f"set (…{key[-4:]})" if key else "not set (offline playbook will be used)"),
+            "ok")
+        if key:
+            check_gemini(key, values.get("GEMINI_MODEL") or "gemini-3.8-flash")
     else:
         say("backend/.env not created yet (created automatically on first run)", "warn")
     for port in (a.port, 5173):
         say(f"port {port} " + ("free" if port_free(port) else "in use"), "ok" if port_free(port) else "warn")
     if not ok:
         sys.exit(1)
+
+
+def read_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            values[k.strip()] = v.strip().strip('"').strip("'")
+    return values
+
+
+def check_gemini(key: str, model: str) -> bool:
+    """One tiny real request, so a bad key or model shows up before you start the app."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    gen: dict = {"thinkingConfig": {"thinkingLevel": "low"}} if model.startswith(("gemini-3", "gemini-4")) else {}
+    body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "Say OK."}]}], "generationConfig": gen}).encode()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    started = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+        say(f"Gemini answered with {model} in {time.time() - started:.1f}s", "ok")
+        return True
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        if exc.code == 400 and "API key not valid" in detail:
+            say("Gemini key is invalid. Create one at https://aistudio.google.com/apikey and update backend/.env", "err")
+        elif exc.code == 404:
+            say(f"Gemini model '{model}' is not available to this key. Set GEMINI_MODEL in backend/.env", "err")
+        elif exc.code == 429:
+            say("Gemini quota or rate limit reached for this key. Wait a minute and try again.", "warn")
+        else:
+            say(f"Gemini returned HTTP {exc.code}: {detail[:200]}", "err")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        say(f"Could not reach Gemini ({exc}). Check your internet connection, VPN or firewall.", "err")
+    return False
 
 
 def _wait(procs: list[subprocess.Popen]) -> None:

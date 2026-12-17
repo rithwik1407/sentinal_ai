@@ -60,13 +60,19 @@ def provider_name(cfg: RuntimeConfig, settings: Settings) -> str:
     return cfg.llm_provider
 
 
+def make_gemini(cfg: RuntimeConfig, settings: Settings) -> GeminiProvider:
+    return GeminiProvider(settings.gemini_api_key or "", cfg.gemini_model, settings.gemini_base_url,
+                          timeout=cfg.llm_timeout_seconds, max_retries=settings.gemini_max_retries,
+                          thinking_level=None if cfg.gemini_thinking_level == "off" else cfg.gemini_thinking_level,
+                          fallback_models=cfg.gemini_fallback_models)
+
+
 def planner_for(cfg: RuntimeConfig, settings: Settings, registry: ToolRegistry) -> Planner:
     if provider_name(cfg, settings) == "gemini":
         if not settings.gemini_api_key:
             log.warning("llm_provider=gemini but GEMINI_API_KEY is not set; using rule-based planner")
             return RuleBasedPlanner()
-        provider = GeminiProvider(settings.gemini_api_key, cfg.gemini_model, settings.gemini_base_url,
-                                  settings.gemini_timeout_seconds)
+        provider = make_gemini(cfg, settings)
         return LLMPlanner(provider, registry)
     return RuleBasedPlanner()
 
