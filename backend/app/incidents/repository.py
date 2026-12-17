@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -68,6 +68,18 @@ class IncidentRepository:
             elif status:
                 q = q.where(Incident.status == status)
             return list(s.scalars(q))
+
+    def delete_incidents_for_services(self, services: list[str]) -> int:
+        """Delete incidents (and their events, tool calls and approvals) for the given services."""
+        from app.database.models import Approval, RemediationAction, TimelineEvent, ToolCall
+        with session_scope(self.sf) as s:
+            ids = list(s.scalars(select(Incident.id).where(Incident.service.in_(services))))
+            if not ids:
+                return 0
+            for model in (ToolCall, TimelineEvent, Approval, RemediationAction):
+                s.execute(delete(model).where(model.incident_id.in_(ids)))
+            s.execute(delete(Incident).where(Incident.id.in_(ids)))
+            return len(ids)
 
     def has_open_incident(self, service: str) -> bool:
         with session_scope(self.sf) as s:

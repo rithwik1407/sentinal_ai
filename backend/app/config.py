@@ -71,6 +71,22 @@ class Settings(BaseSettings):
     auto_investigate: bool = True
     detection_interval_seconds: float = 5.0
 
+    # What Sentinel watches: "simulator" (built-in demo services), "squadsync" (the real SquadSync
+    # deployment) or "auto" (squadsync when SQUADSYNC_API_URL is set, else the simulator).
+    sentinel_target: str = "auto"
+    squadsync_api_url: str | None = None          # e.g. https://squadsync-api-hx9f.onrender.com
+    squadsync_web_url: str | None = None          # e.g. https://<your-app>.vercel.app
+    squadsync_ops_key: str | None = None          # the CRON_SECRET value from Render (for /api/ops)
+    render_api_key: str | None = None             # Render > Account settings > API keys
+    render_service_id: str | None = None          # srv-... (from the service URL on Render)
+    vercel_token: str | None = None               # Vercel > Account settings > Tokens
+    vercel_project_id: str | None = None          # prj_... (Vercel project > Settings > General)
+    vercel_team_id: str | None = None             # only for projects owned by a Vercel team
+    squadsync_check_interval_seconds: float = Field(default=60.0, ge=15, le=3600)
+    squadsync_deep_check_interval_seconds: float = Field(default=300.0, ge=60, le=86400)
+    squadsync_cold_start_timeout_seconds: float = Field(default=75.0, ge=10, le=180)
+    squadsync_slow_ms: float = Field(default=3000.0, ge=200, le=60000)
+
     # API.
     api_key: str | None = None  # when set, mutating endpoints require X-API-Key
     rate_limit_per_minute: int = 300

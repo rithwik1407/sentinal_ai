@@ -21,6 +21,10 @@ def summarize(tool: str, r: dict[str, Any] | None) -> str:
     """One-line, human-readable summary of a tool result. Used as evidence and in older context."""
     if not r:
         return "no data"
+    from app.targets.squadsync.playbook import summarize as squadsync_summary  # local: avoids an import cycle
+    special = squadsync_summary(tool, r)
+    if special:
+        return special
     try:
         if tool == "get_service_health":
             bad = [f"{x['name']} {x['status']} ({x['detail']})" for x in r.get("replicas", []) if x["status"] != "healthy"]

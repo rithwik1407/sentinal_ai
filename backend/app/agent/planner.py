@@ -66,6 +66,7 @@ class Planner(ABC):
 # --------------------------------------------------------------------------- rule based
 class RuleBasedPlanner(Planner):
     name = "rule_based"
+    is_playbook = True
 
     def _checklist(self, state: IncidentState) -> list[tuple[str, str, dict[str, Any]]]:
         s = state.service
@@ -271,11 +272,15 @@ class _ConcludeArgs(BaseModel):
 class LLMPlanner(Planner):
     name = "llm"
 
-    def __init__(self, provider: LLMProvider, registry: ToolRegistry) -> None:
+    def __init__(self, provider: LLMProvider, registry: ToolRegistry, root_causes: dict[str, str] | None = None,
+                 services: list[str] | None = None, system_context: str = "") -> None:
         self.provider = provider
         self.registry = registry
         self.name = provider.name
         self.model = provider.model
+        self.root_causes = root_causes or ROOT_CAUSES
+        self.services = services or ["orders-api", "payments-api", "checkout-api"]
+        self.system = SYSTEM_PROMPT + ("\n\n" + system_context if system_context else "")
 
     def _record(self, state: IncidentState, resp) -> None:
         state.llm.add(resp.prompt_tokens, resp.completion_tokens, resp.latency_ms)
@@ -284,7 +289,7 @@ class LLMPlanner(Planner):
         tools = ", ".join(t.name for t in self.registry.by_category(ToolCategory.INVESTIGATION))
         prompt = (f"{build_context(state, 0, 0)}\n\nAvailable investigation tools: {tools}.\n"
                   "Write a short investigation plan (3-8 imperative steps) for this incident.")
-        resp = self.provider.generate(system=SYSTEM_PROMPT, prompt=prompt, response_schema=PLAN_SCHEMA)
+        resp = self.provider.generate(system=self.system, prompt=prompt, response_schema=PLAN_SCHEMA)
         self._record(state, resp)
         try:
             steps = json.loads(resp.text or "{}").get("steps", [])
@@ -306,7 +311,7 @@ class LLMPlanner(Planner):
                     "reason": {"type": "string", "description": "One sentence: why you are concluding now."},
                     "summary": {"type": "string", "description": "2-3 sentence incident summary."},
                     "hypotheses": {"type": "array", "items": {"type": "object", "properties": {
-                        "cause": {"type": "string", "enum": list(ROOT_CAUSES)},
+                        "cause": {"type": "string", "enum": list(self.root_causes)},
                         "description": {"type": "string"},
                         "confidence": {"type": "number", "description": "0..1"},
                         "evidence": {"type": "array", "items": {"type": "string"},
@@ -314,7 +319,7 @@ class LLMPlanner(Planner):
                         "required": ["cause", "description", "confidence", "evidence"]}},
                     "remediation_plan": {"type": "array", "items": {"type": "object", "properties": {
                         "tool": {"type": "string", "enum": remediation or ["none"]},
-                        "service": {"type": "string", "enum": ["orders-api", "payments-api", "checkout-api"]},
+                        "service": {"type": "string", "enum": list(self.services)},
                         "reason": {"type": "string"}}, "required": ["tool", "service", "reason"]}},
                     "escalate": {"type": "boolean"},
                 },
@@ -334,14 +339,14 @@ class LLMPlanner(Planner):
     def next_action(self, state, tools, round_calls, round_iteration, max_iterations) -> Decision:
         prompt = (build_context(state, max_iterations, round_iteration)
                   + "\n\nDecide the next step: call one investigation tool, or conclude_investigation.")
-        resp = self.provider.generate(system=SYSTEM_PROMPT, prompt=prompt, functions=self._declarations(tools))
+        resp = self.provider.generate(system=self.system, prompt=prompt, functions=self._declarations(tools))
         self._record(state, resp)
         return self._to_decision(state, resp)
 
     def conclude(self, state: IncidentState, round_calls: list) -> Decision:
         prompt = (build_context(state, 0, 0) + "\n\nThe investigation budget is exhausted. "
                   "Call conclude_investigation now using the evidence above.")
-        resp = self.provider.generate(system=SYSTEM_PROMPT, prompt=prompt,
+        resp = self.provider.generate(system=self.system, prompt=prompt,
                                       functions=[self._conclude_declaration()],
                                       allowed_functions=["conclude_investigation"])
         self._record(state, resp)
@@ -361,7 +366,7 @@ class LLMPlanner(Planner):
             return Decision(kind="invalid", reasoning=f"conclude_investigation had invalid arguments: {exc.errors()[0]['msg']}")
         hyps = sorted(parsed.hypotheses, key=lambda h: h.confidence, reverse=True)[:3]
         for h in hyps:
-            if h.cause not in ROOT_CAUSES:
+            if h.cause not in self.root_causes:
                 h.cause = "unknown"
         plan = [PlanStep(tool=str(s.get("tool")), args={"service": s.get("service", state.service)},
                          reason=str(s.get("reason", ""))) for s in parsed.remediation_plan if s.get("tool") != "none"]

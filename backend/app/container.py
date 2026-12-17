@@ -25,7 +25,7 @@ from app.llm.gemini import GeminiProvider
 from app.observability.metrics import AgentMetrics
 from app.simulator.clock import Clock, RealClock
 from app.simulator.environment import SimulatedEnvironment
-from app.tools import build_registry
+from app.targets import Target, build_target
 from app.tools.registry import ToolRegistry
 
 log = logging.getLogger("sentinel.container")
@@ -48,10 +48,11 @@ class Container:
     incidents: IncidentService
     metrics: AgentMetrics
     config: ConfigStore
+    target: Target | None = None
     extras: dict[str, Any] = field(default_factory=dict)
 
     def make_planner(self, cfg: RuntimeConfig) -> Planner:
-        return planner_for(cfg, self.settings, self.registry)
+        return planner_for(cfg, self.settings, self.registry, self.target)
 
 
 def provider_name(cfg: RuntimeConfig, settings: Settings) -> str:
@@ -68,21 +69,24 @@ def make_gemini(cfg: RuntimeConfig, settings: Settings) -> GeminiProvider:
                           max_quota_wait=settings.gemini_max_quota_wait_seconds)
 
 
-def planner_for(cfg: RuntimeConfig, settings: Settings, registry: ToolRegistry) -> Planner:
+def planner_for(cfg: RuntimeConfig, settings: Settings, registry: ToolRegistry, target: Target | None = None) -> Planner:
+    playbook = target.playbook() if target is not None else RuleBasedPlanner()
     if provider_name(cfg, settings) == "gemini":
         if not settings.gemini_api_key:
-            log.warning("llm_provider=gemini but GEMINI_API_KEY is not set; using rule-based planner")
-            return RuleBasedPlanner()
+            log.warning("llm_provider=gemini but GEMINI_API_KEY is not set; using the playbook")
+            return playbook
         provider = make_gemini(cfg, settings)
-        return LLMPlanner(provider, registry)
-    return RuleBasedPlanner()
+        if target is None:
+            return LLMPlanner(provider, registry)
+        return LLMPlanner(provider, registry, target.root_causes, target.services, target.system_context)
+    return playbook
 
 
 def build_container(settings: Settings, *, database_url: str | None = None, clock: Clock | None = None,
                     simulator: SimulatedEnvironment | None = None, metrics: AgentMetrics | None = None,
                     auto_approve_actor: str | None = None, seconds_per_tool_call: float = 0.0,
                     migrate: bool | None = None, runtime_config: RuntimeConfig | None = None,
-                    persist_config: bool = True) -> Container:
+                    persist_config: bool = True, target: Target | str | None = None, transport=None) -> Container:
     url = database_url or settings.database_url
     engine = make_engine(url)
     if migrate if migrate is not None else settings.auto_migrate:
@@ -91,6 +95,7 @@ def build_container(settings: Settings, *, database_url: str | None = None, cloc
         create_all(engine)
     sf = make_session_factory(engine)
 
+    explicit_sim = simulator is not None or clock is not None
     clock = clock or RealClock()
     base_cfg = runtime_config or RuntimeConfig.from_settings(settings)
     if persist_config and runtime_config is None:
@@ -104,7 +109,11 @@ def build_container(settings: Settings, *, database_url: str | None = None, cloc
 
     simulator = simulator or SimulatedEnvironment(clock, seed=settings.sim_seed,
                                                   tool_failure_rate=base_cfg.sim_tool_failure_rate)
-    registry = build_registry()
+    # Tests, the benchmark and callers that pass their own simulator always use the simulator target.
+    if not isinstance(target, Target):
+        name = target if isinstance(target, str) else ("simulator" if explicit_sim else None)
+        target = build_target(settings, simulator, name=name, transport=transport)
+    registry = target.registry
     repo = IncidentRepository(sf)
     approvals = ApprovalService(repo)
     metrics = metrics or AgentMetrics()
@@ -128,15 +137,16 @@ def build_container(settings: Settings, *, database_url: str | None = None, cloc
         retry.max_retries = cfg.max_tool_retries
         simulator.tool_failure_rate = cfg.sim_tool_failure_rate
         for t in registry.all():
-            t.enabled = t.name not in cfg.disabled_tools
+            t.enabled = t.unavailable_reason is None and t.name not in cfg.disabled_tools
 
     config.on_change(apply)
 
     runtime = AgentRuntime(registry=registry, executor=executor, repo=repo, approvals=approvals,
                            simulator=simulator, clock=clock, config=config.get,
-                           planner_factory=lambda cfg: planner_for(cfg, settings, registry), metrics=metrics,
-                           auto_approve_actor=auto_approve_actor, seconds_per_tool_call=seconds_per_tool_call)
+                           planner_factory=lambda cfg: planner_for(cfg, settings, registry, target), metrics=metrics,
+                           auto_approve_actor=auto_approve_actor, seconds_per_tool_call=seconds_per_tool_call,
+                           target=target)
     worker = AgentWorker(runtime, settings.worker_threads)
     incidents = IncidentService(repo, worker)
     return Container(settings, engine, sf, clock, simulator, registry, repo, approvals, executor, runtime,
-                     worker, incidents, metrics, config)
+                     worker, incidents, metrics, config, target)

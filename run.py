@@ -320,12 +320,83 @@ def cmd_doctor(a) -> None:
                          if m.strip()]
             check_gemini(key, values.get("GEMINI_MODEL") or "gemini-3.8-flash", fallbacks,
                          values.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta")
+        if values.get("SQUADSYNC_API_URL") and (values.get("SENTINEL_TARGET") or "auto") != "simulator":
+            check_squadsync(values)
+        else:
+            say("watching: the built-in simulator (set SQUADSYNC_API_URL to watch SquadSync)", "ok")
     else:
         say("backend/.env not created yet (created automatically on first run)", "warn")
     for port in (a.port, 5173):
         say(f"port {port} " + ("free" if port_free(port) else "in use"), "ok" if port_free(port) else "warn")
     if not ok:
         sys.exit(1)
+
+
+def _http(url: str, headers: dict[str, str] | None = None, timeout: float = 20):
+    """GET returning (status, seconds, body text). status: an HTTP code, 'timeout' or 'network'."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-doctor", **(headers or {})})
+    started = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, time.time() - started, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, time.time() - started, exc.read().decode(errors="replace")
+    except (TimeoutError, urllib.error.URLError, OSError) as exc:
+        return ("timeout" if "timed out" in str(exc) else "network"), time.time() - started, str(exc)
+
+
+def check_squadsync(v: dict[str, str]) -> None:
+    """Check every SquadSync connection Sentinel will use. Never prints a secret."""
+    import json
+
+    api = v["SQUADSYNC_API_URL"].rstrip("/")
+    status, secs, body = _http(api + "/api/health", timeout=75)
+    if status == 200:
+        db = json.loads(body).get("db") if body.startswith("{") else "?"
+        say(f"SquadSync API answered in {secs:.1f}s · database {db}" + (" (it was asleep)" if secs > 8 else ""),
+            "ok" if db == "up" else "warn")
+    else:
+        say(f"SquadSync API {api} did not answer /api/health ({status}). Check SQUADSYNC_API_URL.", "err")
+        return
+    key = v.get("SQUADSYNC_OPS_KEY", "")
+    if key:
+        status, _, body = _http(api + "/api/ops/health", {"x-ops-key": key})
+        if status == 200:
+            probs = json.loads(body).get("problems", [])
+            say("SquadSync ops check works" + (f" · problems now: {', '.join(p['code'] for p in probs)}" if probs else " · all healthy"),
+                "ok" if not probs else "warn")
+        elif status == 404:
+            say("SquadSync has no /api/ops yet: merge the 'sentinel-ops' pull request on squad_alert", "warn")
+        elif status == 401:
+            say("SQUADSYNC_OPS_KEY does not match CRON_SECRET on Render", "err")
+        else:
+            say(f"SquadSync ops check failed ({status})", "warn")
+    else:
+        say("SQUADSYNC_OPS_KEY not set: Redis, alert queue and Telegram checks are off", "warn")
+    web = v.get("SQUADSYNC_WEB_URL", "").rstrip("/")
+    if web:
+        status, _, body = _http(web + "/api/ping", timeout=45)
+        say("web app on Vercel reaches the API" if status == 200 and "pong" in body
+            else f"web app {web}/api/ping failed ({status})", "ok" if status == 200 else "warn")
+    else:
+        say("SQUADSYNC_WEB_URL not set: the Vercel web app is not checked", "warn")
+    if v.get("RENDER_API_KEY") and v.get("RENDER_SERVICE_ID"):
+        status, _, body = _http(f"https://api.render.com/v1/services/{v['RENDER_SERVICE_ID']}",
+                                {"Authorization": f"Bearer {v['RENDER_API_KEY']}", "Accept": "application/json"})
+        msgs = {200: "Render API key works", 401: "Render refused RENDER_API_KEY", 404: "Render has no service RENDER_SERVICE_ID"}
+        say(msgs.get(status, f"Render API check failed ({status})"), "ok" if status == 200 else "err")
+    else:
+        say("RENDER_API_KEY / RENDER_SERVICE_ID not set: Sentinel cannot read deploys or restart", "warn")
+    if v.get("VERCEL_TOKEN") and v.get("VERCEL_PROJECT_ID"):
+        team = f"&teamId={v['VERCEL_TEAM_ID']}" if v.get("VERCEL_TEAM_ID") else ""
+        status, _, _ = _http(f"https://api.vercel.com/v6/deployments?limit=1&projectId={v['VERCEL_PROJECT_ID']}{team}",
+                             {"Authorization": f"Bearer {v['VERCEL_TOKEN']}"})
+        say("Vercel token works" if status == 200 else f"Vercel API check failed ({status})", "ok" if status == 200 else "err")
+    else:
+        say("VERCEL_TOKEN / VERCEL_PROJECT_ID not set: web rollbacks are off", "warn")
 
 
 def read_env(path: Path) -> dict[str, str]:

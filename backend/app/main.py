@@ -45,14 +45,23 @@ def create_app(settings: Settings | None = None, container: Container | None = N
                 cfg = c.config.get()
                 c.incidents.create(title=alert.title, service=alert.service, description=alert.description,
                                    severity=alert.severity, source="alert", investigate=cfg.auto_investigate)
-            monitor = AlertMonitor(c.simulator, open_incident, c.repo.has_open_incident,
+            target = c.target
+            real = target is not None and target.name != "simulator"
+            if real:
+                clear_simulated_history(c)
+            monitor = AlertMonitor(target.evaluate if target else c.simulator, open_incident, c.repo.has_open_incident,
                                    enabled=lambda: c.config.get().auto_detect_incidents,
-                                   interval=settings.detection_interval_seconds)
+                                   interval=target.monitor.cfg.check_interval if real else settings.detection_interval_seconds,
+                                   should_open=target.should_open if target else None)
             monitor.start()
+            app.state.monitor = monitor
 
             def gauges():
                 while not stop.wait(5):
                     try:
+                        if real:
+                            c.metrics.active_incidents.set(c.repo.stats()["active"])
+                            continue
                         for s in SERVICES:
                             h = c.simulator.service_health(s)
                             c.metrics.service_error_rate.labels(s).set(h["error_rate_pct"])
@@ -63,6 +72,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
                         log.exception("gauge update failed")
             threading.Thread(target=gauges, daemon=True, name="gauges").start()
         log.info("Sentinel started", extra={"provider": settings.resolved_provider,
+                                            "target": c.target.name if c.target else "simulator",
                                             "database": settings.database_url.split("://")[0]})
         yield
         stop.set()
@@ -101,6 +111,23 @@ def create_app(settings: Settings | None = None, container: Container | None = N
     if settings.serve_frontend:
         mount_frontend(app, Path(settings.frontend_dist))
     return app
+
+
+SIM_HISTORY_KEY = "simulated_history_cleared"
+
+
+def clear_simulated_history(c: Container) -> None:
+    """When Sentinel first runs against a real system, remove the old simulated demo incidents once."""
+    from app.database.models import AppSetting
+    from app.database.session import session_scope
+    with session_scope(c.session_factory) as s:
+        if s.get(AppSetting, SIM_HISTORY_KEY) is not None:
+            return
+    removed = c.repo.delete_incidents_for_services(list(SERVICES))
+    with session_scope(c.session_factory) as s:
+        s.add(AppSetting(key=SIM_HISTORY_KEY, value={"removed": removed}))
+    if removed:
+        log.info("removed %d simulated incidents (now watching %s)", removed, c.target.label if c.target else "")
 
 
 API_PREFIXES = ("api/", "api", "metrics", "health", "docs", "redoc", "openapi.json")

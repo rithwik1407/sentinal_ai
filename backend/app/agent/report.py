@@ -7,10 +7,10 @@ from typing import Any
 
 from app.agent.memory import summarize
 from app.agent.state import IncidentState
-from app.simulator.faults import ROOT_CAUSES
 
 
 def build_report(state: IncidentState, events: list[dict[str, Any]]) -> dict[str, Any]:
+    from app.targets import describe_cause  # local: targets import the agent package
     top = state.hypotheses[0] if state.hypotheses else None
     duration = (state.finished_at - state.started_at) if state.finished_at and state.started_at else None
     evidence = [f"{c.tool}: {summarize(c.tool, c.result)}" for c in state.tool_history
@@ -22,7 +22,7 @@ def build_report(state: IncidentState, events: list[dict[str, Any]]) -> dict[str
         "status": state.phase.value,
         "generated_at": datetime.now(UTC).isoformat(),
         "summary": state.summary,
-        "root_cause": ({"cause": top.cause, "description": ROOT_CAUSES.get(top.cause, top.description),
+        "root_cause": ({"cause": top.cause, "description": describe_cause(top.cause, top.description),
                         "confidence": top.confidence, "evidence": top.evidence} if top else None),
         "hypotheses": [h.model_dump() for h in state.hypotheses],
         "evidence": evidence[-12:],

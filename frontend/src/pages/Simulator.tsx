@@ -9,6 +9,20 @@ const SERVICES = ["orders-api", "payments-api", "checkout-api"];
 const LEVEL_COLOR: Record<string, string> = { ERROR: "text-bad", WARN: "text-warn", INFO: "text-dim" };
 
 export default function Simulator() {
+  const { data: m } = usePoll(api.metrics, 0);
+  if (m?.target && m.target !== "simulator") {
+    return (
+      <div>
+        <PageHeader title="Simulator" sub="Off while Sentinel watches a real system." />
+        <div className="panel p-4 text-muted">Sentinel is watching your live deployment, so fake failures are turned off and only real problems open incidents.
+          To demo the simulator again, set <span className="mono">SENTINEL_TARGET=simulator</span> in backend/.env and restart.</div>
+      </div>
+    );
+  }
+  return <SimulatorPage />;
+}
+
+function SimulatorPage() {
   const { toast, announce } = useFeedback();
   const { data: sim, error, refresh } = usePoll(api.simState, 2000);
   const { data: scenarios } = usePoll(api.simScenarios, 0);

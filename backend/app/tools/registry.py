@@ -65,6 +65,8 @@ class ToolSpec:
     idempotent: bool = True
     output_model: type[BaseModel] | None = None
     enabled: bool = True
+    # Set when the tool cannot work in this setup (for example a missing API key); it then stays disabled.
+    unavailable_reason: str | None = None
 
     def input_schema(self) -> dict[str, Any]:
         return self.input_model.model_json_schema()
@@ -74,7 +76,7 @@ class ToolSpec:
             "name": self.name, "description": self.description, "category": self.category.value,
             "permission": self.permission.value, "risk": self.risk.value,
             "timeout_seconds": self.timeout_seconds, "requires_approval": self.requires_approval,
-            "enabled": self.enabled, "input_schema": self.input_schema(),
+            "enabled": self.enabled, "unavailable_reason": self.unavailable_reason, "input_schema": self.input_schema(),
         }
 
 

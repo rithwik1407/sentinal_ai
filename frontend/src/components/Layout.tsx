@@ -23,6 +23,9 @@ const TITLES: Record<string, string> = {
 export default function Layout() {
   const { data: m } = usePoll(api.metrics, 4000);
   const { data: settings } = usePoll(api.settings, 15000);
+  const live = !!m?.target && m.target !== "simulator";
+  const { data: target } = usePoll(() => (live ? api.target() : Promise.resolve(null)), 15000, [live]);
+  const problems = target ? Object.entries(target.components ?? {}).filter(([, c]) => !c.ok) : [];
   const { pathname } = useLocation();
   const [open, setOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
@@ -60,7 +63,7 @@ export default function Layout() {
           <button type="button" className="ml-auto rounded p-1 text-muted hover:text-fg lg:hidden" onClick={() => setOpen(false)} aria-label="Close menu"><X className="h-4 w-4" /></button>
         </div>
         <nav aria-label="Main" className="flex flex-col gap-0.5">
-          {NAV.map(({ to, label, icon: Icon, end, badge }) => {
+          {NAV.filter((n) => !(live && n.to === "/simulator")).map(({ to, label, icon: Icon, end, badge }) => {
             const count = badge === "incidents" ? m?.incidents.active : badge === "approvals" ? m?.incidents.awaiting_approval : 0;
             return (
               <NavLink key={to} to={to} end={end}
@@ -75,7 +78,7 @@ export default function Layout() {
           })}
         </nav>
         <div className="mt-auto px-2.5 text-[11.5px] leading-[1.7] text-dim">
-          Mode: simulation<br />
+          Mode: {live ? `live · ${target?.label ?? m?.target}` : "simulation"}<br />
           Planner: {m?.provider === "gemini" ? cfg?.gemini_model ?? "gemini" : m?.provider === "rule_based" ? "rule-based playbook" : "…"}<br />
           Max iterations: {cfg?.max_iterations ?? "…"}
         </div>
@@ -101,14 +104,20 @@ export default function Layout() {
             </ol>
           </nav>
           <div className="flex-1" />
-          {m && (
+          {live && target && (
+            <Link to="/" className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors sm:flex ${problems.length ? "border-bad/40 text-bad hover:bg-bad/10" : "border-line2 text-muted hover:text-fg"}`}>
+              <HealthDot status={problems.length ? "down" : "healthy"} />
+              {problems.length ? `SquadSync: ${problems.map(([k]) => k).join(", ")} failing` : target.checked_at ? "SquadSync healthy" : "SquadSync: first check running"}
+            </Link>
+          )}
+          {m && !live && (
             <Link to="/simulator" className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors sm:flex ${unhealthy.length ? "border-bad/40 text-bad hover:bg-bad/10" : "border-line2 text-muted hover:text-fg"}`}>
               <HealthDot status={unhealthy[0]?.status ?? "healthy"} />
               {unhealthy.length ? `${unhealthy.map((s) => s.service).join(", ")} ${unhealthy.length > 1 ? "unhealthy" : unhealthy[0].status}` : "All services healthy"}
             </Link>
           )}
           <span className="hidden items-center gap-1.5 rounded-full border border-line2 px-2.5 py-1 text-[11.5px] text-muted md:flex">
-            <span aria-hidden className="h-[7px] w-[7px] rounded-full bg-ok" />Simulation environment
+            <span aria-hidden className={`h-[7px] w-[7px] rounded-full ${live ? "bg-accent" : "bg-ok"}`} />{live ? "Live system" : "Simulation environment"}
           </span>
         </header>
         <main id="main" ref={mainRef} tabIndex={-1} className="min-h-0 flex-1 overflow-auto px-4 py-5 outline-none sm:px-6">

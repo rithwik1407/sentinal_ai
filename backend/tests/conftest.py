@@ -1,3 +1,4 @@
+import os
 import time
 
 import pytest
@@ -8,6 +9,9 @@ from app.container import build_container
 from app.observability.metrics import AgentMetrics
 from app.simulator.clock import VirtualClock
 from app.simulator.environment import SimulatedEnvironment
+
+# Tests never talk to a real deployment, whatever backend/.env says.
+os.environ["SENTINEL_TARGET"] = "simulator"
 
 
 def fast_config(**kw) -> RuntimeConfig:

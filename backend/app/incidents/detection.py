@@ -55,23 +55,27 @@ def evaluate(simulator) -> list[Alert]:
 
 
 class AlertMonitor:
-    """Polls the simulator and opens an incident per service when an alert fires (deduplicated
-    against open incidents for the same service)."""
+    """Polls the watched system and opens an incident per service when an alert fires (deduplicated
+    against open incidents for the same service).
 
-    def __init__(self, simulator, open_incident: Callable[[Alert], None], has_open: Callable[[str], bool],
-                 enabled: Callable[[], bool], interval: float = 5.0) -> None:
-        self.simulator = simulator
+    `source` is either a function returning alerts (a target's `evaluate`) or a simulator."""
+
+    def __init__(self, source, open_incident: Callable[[Alert], None], has_open: Callable[[str], bool],
+                 enabled: Callable[[], bool], interval: float = 5.0,
+                 should_open: Callable[[Alert], bool] | None = None) -> None:
+        self.evaluate = source if callable(source) else (lambda: evaluate(source))
         self.open_incident = open_incident
         self.has_open = has_open
         self.enabled = enabled
         self.interval = interval
+        self.should_open = should_open or (lambda _a: True)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def check_once(self) -> list[Alert]:
         opened = []
-        for alert in evaluate(self.simulator):
-            if not self.has_open(alert.service):
+        for alert in self.evaluate():
+            if not self.has_open(alert.service) and self.should_open(alert):
                 self.open_incident(alert)
                 opened.append(alert)
         return opened

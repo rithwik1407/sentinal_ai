@@ -78,6 +78,8 @@ def _not_found(what: str, ident: str) -> HTTPException:
 @router.post("/incidents", response_model=IncidentOut, status_code=201, dependencies=[Depends(write_guard)],
              tags=["incidents"])
 def create_incident(body: IncidentCreate, c: Container = Depends(container)):
+    if c.target is not None and body.service not in c.target.services:
+        raise HTTPException(422, f"service must be one of: {', '.join(c.target.services)}")
     row = c.incidents.create(title=body.title, service=body.service, description=body.description,
                              severity=body.severity, source="manual", investigate=body.investigate)
     return _incident_out(c.repo.get(row.id))
@@ -223,7 +225,8 @@ def tools(c: Container = Depends(container)):
 @router.get("/metrics", tags=["metrics"])
 def metrics(c: Container = Depends(container)):
     stats = c.repo.stats()
-    health = {s: c.simulator.service_health(s) for s in SERVICES}
+    simulated = c.target is None or c.target.name == "simulator"
+    health = {s: c.simulator.service_health(s) for s in SERVICES} if simulated else {}
     recent = [TimelineEventOut.model_validate(e).model_dump(mode="json") for e in c.repo.recent_events(25)]
     with session_scope(c.session_factory) as s:
         latest = s.scalars(select(EvaluationRun).where(EvaluationRun.status == "done")
@@ -234,7 +237,36 @@ def metrics(c: Container = Depends(container)):
     return {"incidents": stats, "services": health, "recent_activity": recent, "latest_evaluation": latest_eval,
             "tools": {"total_calls": calls, "success": sum(v["success"] for v in tool_stats.values()),
                       "blocked": sum(v["blocked"] for v in tool_stats.values())},
-            "provider": provider_name(c.config.get(), c.settings)}
+            "provider": provider_name(c.config.get(), c.settings),
+            "target": c.target.name if c.target else "simulator"}
+
+
+# --------------------------------------------------------------------- target
+@router.get("/target", tags=["target"])
+def target_status(c: Container = Depends(container)):
+    """What Sentinel watches, which integrations are connected (never secret values) and the latest check."""
+    t = c.target
+    if t is None:
+        return {"name": "simulator", "label": "Simulated microservices", "services": list(SERVICES)}
+    return {"name": t.name, "label": t.label, "services": t.services, **t.status()}
+
+
+@router.post("/target/check", dependencies=[Depends(write_guard)], tags=["target"])
+async def target_check(request: Request, c: Container = Depends(container)):
+    """Run every check now (including the deep ones) and open incidents for anything wrong."""
+    t = c.target
+    if t is None or t.name == "simulator":
+        raise HTTPException(409, "the simulator is checked continuously")
+    monitor = getattr(request.app.state, "monitor", None)
+
+    def run() -> int:
+        t.monitor._last_deep = 0.0
+        if monitor is not None and c.config.get().auto_detect_incidents:
+            return len(monitor.check_once())
+        t.evaluate()
+        return 0
+    opened = await run_in_threadpool(run)
+    return {"opened_incidents": opened, **target_status(c)}
 
 
 # ------------------------------------------------------------------ simulator
@@ -260,6 +292,8 @@ def simulator_logs(service: str = Query("orders-api"), level: str | None = None,
 
 @router.post("/simulator/trigger", status_code=201, dependencies=[Depends(write_guard)], tags=["simulator"])
 def trigger(body: TriggerIn, x_actor: str | None = Header(default=None), c: Container = Depends(container)):
+    if c.target is not None and c.target.name != "simulator":
+        raise HTTPException(409, f"Sentinel is watching {c.target.label}; the simulator is off")
     try:
         fault = c.simulator.trigger(body.fault_type, body.service, body.intensity, body.params)
     except SimulatorError as exc:
@@ -299,6 +333,9 @@ def get_settings(c: Container = Depends(container)):
             "gemini_key_configured": bool(c.settings.gemini_api_key),
             "gemini_key_hint": (f"…{c.settings.gemini_api_key[-4:]}" if c.settings.gemini_api_key else None),
             "database": c.settings.database_url.split("://")[0], "redis": bool(c.settings.redis_url),
+            "target": {"name": c.target.name if c.target else "simulator",
+                       "label": c.target.label if c.target else "Simulated microservices",
+                       "services": c.target.services if c.target else list(SERVICES)},
             "tools": [t.name for t in c.registry.all()]}
 
 

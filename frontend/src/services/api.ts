@@ -52,7 +52,7 @@ export interface Report {
 
 export interface ToolInfo {
   name: string; description: string; category: string; permission: string; risk: string; timeout_seconds: number;
-  requires_approval: boolean; enabled: boolean; input_schema: Record<string, any>;
+  requires_approval: boolean; enabled: boolean; unavailable_reason?: string | null; input_schema: Record<string, any>;
   stats: { calls: number; success: number; failure: number; blocked: number; avg_duration_ms: number };
 }
 
@@ -72,6 +72,17 @@ export interface Metrics {
   latest_evaluation: { id: string; provider: string; summary: Record<string, any> } | null;
   tools: { total_calls: number; success: number; blocked: number };
   provider: string;
+  target?: string;
+}
+
+export interface Integration { connected: boolean; url?: string | null; needs?: string }
+export interface ComponentStatus { ok: boolean; error?: string | null; [k: string]: any }
+export interface TargetStatus {
+  name: string; label: string; services: string[];
+  integrations?: Record<string, Integration>;
+  check_interval_seconds?: number; deep_check_interval_seconds?: number;
+  checked_at?: number | null; components?: Record<string, ComponentStatus>;
+  open_alerts?: { service: string; title: string; severity: string }[];
 }
 
 export interface Sample { ts: number; rps: number; error_rate: number; p95_ms: number; cpu: number; mem: number; db_conns: number; status: string }
@@ -93,10 +104,10 @@ export interface RuntimeConfig {
   max_iterations: number; max_tool_retries: number; max_remediation_attempts: number;
   max_consecutive_blocked_calls: number; verification_checks: number; verification_interval_seconds: number;
   verification_settle_seconds: number; incident_timeout_seconds: number; auto_detect_incidents: boolean;
-  auto_investigate: boolean; sim_tool_failure_rate: number; disabled_tools: string[];
+  auto_investigate: boolean; auto_approve_low_risk: boolean; sim_tool_failure_rate: number; disabled_tools: string[];
 }
 export interface SettingsInfo {
-  config: RuntimeConfig; effective_provider: string; gemini_key_configured: boolean; gemini_key_hint: string | null; database: string; redis: boolean; tools: string[];
+  config: RuntimeConfig; effective_provider: string; target?: { name: string; label: string; services: string[] }; gemini_key_configured: boolean; gemini_key_hint: string | null; database: string; redis: boolean; tools: string[];
 }
 export interface LlmTest {
   ok: boolean; provider: string; configured_model: string; model?: string; latency_ms?: number; reply?: string;
@@ -160,6 +171,8 @@ export const api = {
   reject: (id: string, note?: string) => request<Approval>("POST", `/api/approvals/${id}/reject`, { note }),
   tools: () => request<ToolInfo[]>("GET", "/api/tools"),
   metrics: () => request<Metrics>("GET", "/api/metrics"),
+  target: () => request<TargetStatus>("GET", "/api/target"),
+  targetCheck: () => request<TargetStatus & { opened_incidents: number }>("POST", "/api/target/check"),
   simState: () => request<SimState>("GET", "/api/simulator/state"),
   simScenarios: () => request<FaultScenario[]>("GET", "/api/simulator/scenarios"),
   simLogs: (service: string, level?: string) =>

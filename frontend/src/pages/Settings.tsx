@@ -152,6 +152,9 @@ export default function SettingsPage() {
           <div className="space-y-3.5 p-4">
             <Switch checked={cfg.auto_detect_incidents} onChange={(v) => setCfg({ ...cfg, auto_detect_incidents: v })} label="Open incidents automatically when alerts fire" />
             <Switch checked={cfg.auto_investigate} onChange={(v) => setCfg({ ...cfg, auto_investigate: v })} label="Start the agent automatically on new alerts" />
+            <Switch checked={cfg.auto_approve_low_risk} onChange={(v) => setCfg({ ...cfg, auto_approve_low_risk: v })}
+              label="Run low-risk fixes without asking" description="Waking the API and setting the Telegram webhook again. Restarts and rollbacks always wait for your approval." />
+            <p className="text-[12px] text-dim">Watching: <b className="font-medium text-fg">{data.target?.label ?? "Simulated microservices"}</b>. Connections are set in backend/.env and are never shown here.</p>
             <div><label htmlFor={ids.actor} className="label mb-1 block">Your name in the audit log</label>
               <input id={ids.actor} className="input" value={actor} onChange={(e) => setActor(e.target.value)} onBlur={() => localStorageSet("sentinel.actor", actor)} />
               <p className="mt-0.5 text-[11px] text-dim">Sent as the X-Actor header on approvals and changes.</p></div>

@@ -40,7 +40,10 @@ export default function Tools() {
                       <td className="td"><Chip tone={t.permission === "write" ? "amber" : "gray"}>{t.permission}</Chip></td>
                       <td className="td"><div className="flex items-center gap-1.5"><RiskChip r={t.risk} />{t.requires_approval && <Lock aria-label="Requires human approval" className="h-3.5 w-3.5 text-warn" />}</div></td>
                       <td className="td mono">{t.timeout_seconds}s</td>
-                      <td className="td"><Chip tone={t.enabled ? "green" : "red"}>{t.enabled ? "enabled" : "disabled"}</Chip></td>
+                      <td className="td">
+                        <Chip tone={t.enabled ? "green" : t.unavailable_reason ? "gray" : "red"}>{t.enabled ? "enabled" : t.unavailable_reason ? "not connected" : "disabled"}</Chip>
+                        {t.unavailable_reason && <div className="mt-1 max-w-[180px] text-[11px] text-dim">{t.unavailable_reason}</div>}
+                      </td>
                       <td className="td mono whitespace-nowrap">{t.stats.calls}{t.stats.blocked ? <span className="text-warn"> (+{t.stats.blocked} blocked)</span> : ""}</td>
                       <td className="td mono whitespace-nowrap">{rate === null ? "—" : <span className={rate < 0.9 ? "text-warn" : "text-ok"}>{Math.round(rate * 100)}%</span>}{t.stats.failure ? <span className="text-bad"> · {t.stats.failure} failed</span> : ""}</td>
                       <td className="td mono whitespace-nowrap">{t.stats.calls ? `${t.stats.avg_duration_ms.toFixed(1)} ms` : "—"}</td>

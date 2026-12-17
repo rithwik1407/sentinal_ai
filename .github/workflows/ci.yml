@@ -75,6 +75,8 @@ jobs:
         run: python run.py setup
       - name: Start and smoke-test the single-port server
         shell: bash
+        env:
+          SENTINEL_TARGET: simulator   # CI never touches the live SquadSync deployment
         run: |
           python run.py --port 8000 > server.log 2>&1 &
           for i in $(seq 1 60); do curl -fs http://localhost:8000/health && break; sleep 2; done

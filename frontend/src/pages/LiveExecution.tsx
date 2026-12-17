@@ -21,7 +21,7 @@ export default function LiveExecution() {
   }, [id, incidents, nav]);
 
   if (!id) return incidents && !incidents.length
-    ? <div><h1 className="mb-4 text-xl font-semibold">Live execution</h1><div className="panel"><Empty>No incidents yet. Trigger a failure on the <Link className="text-accent2 underline-offset-2 hover:underline" to="/simulator">Simulator</Link>.</Empty></div></div>
+    ? <div><h1 className="mb-4 text-xl font-semibold">Live execution</h1><div className="panel"><Empty>No incidents yet. When a check finds a problem, or you trigger a failure on the <Link className="text-accent2 underline-offset-2 hover:underline" to="/simulator">Simulator</Link>, it shows up here.</Empty></div></div>
     : <PageSkeleton />;
   return <LiveView key={id} id={id} options={incidents ?? []} />;
 }

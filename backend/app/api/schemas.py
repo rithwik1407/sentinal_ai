@@ -10,11 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from app.simulator.faults import FaultType
 
 ServiceName = Literal["orders-api", "payments-api", "checkout-api"]
+AnyService = Literal["orders-api", "payments-api", "checkout-api", "squadsync-api", "squadsync-web"]
 
 
 class IncidentCreate(BaseModel):
     title: str = Field(min_length=3, max_length=200)
-    service: ServiceName
+    service: AnyService
     description: str = Field(default="", max_length=4000)
     severity: Literal["SEV-1", "SEV-2", "SEV-3"] = "SEV-2"
     investigate: bool = Field(default=False, description="Start the agent immediately")
@@ -149,5 +150,6 @@ class SettingsPatch(BaseModel):
     incident_timeout_seconds: float | None = Field(default=None, ge=30, le=7200)
     auto_detect_incidents: bool | None = None
     auto_investigate: bool | None = None
+    auto_approve_low_risk: bool | None = None
     sim_tool_failure_rate: float | None = Field(default=None, ge=0, le=0.5)
     disabled_tools: list[str] | None = None

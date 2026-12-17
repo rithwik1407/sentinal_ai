@@ -7,8 +7,9 @@ human to approve it**, applies it once, and only marks the incident resolved aft
 
 The core of the project is the harness around the model: a runtime, a tool registry, an executor
 and an approval gate. **The model only proposes the next step; tested code decides whether it is
-allowed and runs it.** It works against a realistic simulated environment, so the whole system runs
-on a laptop with one command: no Docker, no cloud infrastructure, no separate database server.
+allowed and runs it.** It watches a **real app, [SquadSync](https://github.com/rithwik1407/squad_alert)** (API on Render, web app on
+Vercel), and also ships a simulated environment for demos and the benchmark. Everything runs on a laptop
+with one command: no Docker, no cloud infrastructure, no separate database server.
 
 ![Live execution](docs/screenshots/live-approval.png)
 
@@ -88,6 +89,43 @@ On Windows use `py run.py` if `python` is not on your PATH. Use `--port 8080` if
 **Optional services.** Point `DATABASE_URL` in `backend/.env` at a PostgreSQL server and set `REDIS_URL` for
 shared rate limiting; both are optional. Prometheus and Grafana configs for local installs are in
 [monitoring/](monitoring/README.md).
+
+## Watching SquadSync (the real app)
+
+With `SQUADSYNC_API_URL` set in `backend/.env`, Sentinel stops using the simulator and watches the live
+SquadSync deployment. Old simulated incidents are removed the first time it starts this way, and from
+then on only real problems open incidents.
+
+| What it checks | How often | Needs |
+|---|---|---|
+| API `/api/health`: reachable, MongoDB up, response time, cold start | every 60 s | `SQUADSYNC_API_URL` |
+| Web app on Vercel and its `/api` proxy to Render | every 60 s | `SQUADSYNC_WEB_URL` |
+| Redis, the match-alert queue, failed alerts and why, the alert worker, the Telegram webhook, recent error lines | every 5 min | `SQUADSYNC_OPS_KEY` (= `CRON_SECRET` on Render) |
+| Render deploys (failed builds), suspension, logs, CPU and memory | every 5 min | `RENDER_API_KEY`, `RENDER_SERVICE_ID` |
+| Vercel production deployments | every 5 min | `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` |
+
+The 60-second ping also keeps Render's free instance awake. A sleeping instance that answers on a second
+try is shown as a cold start, not an incident.
+
+**What it can fix**
+
+| Problem | Fix | Approval |
+|---|---|---|
+| API asleep | `wake_squadsync_api` | automatic (low risk) |
+| Telegram webhook missing or failing | `reregister_telegram_webhook` | automatic (low risk) |
+| Alerts failed for a temporary reason | `retry_failed_alerts` | you approve |
+| API crashed or stuck, alert worker stopped, MongoDB or Redis connection dropped, slow API | `restart_render_service` | you approve |
+| A new deploy broke the API | `rollback_render_deploy` | you approve |
+| A deploy failed for a temporary reason | `redeploy_render_service` | you approve |
+| A new web release is broken | `rollback_vercel_deployment` | you approve |
+
+Problems a restart cannot fix are escalated with the exact next step: wrong `MONGODB_URI` or Atlas
+network access, the Upstash request limit, an expired Telegram/WhatsApp/Firebase credential, a failed
+build, a broken Vercel proxy or a suspended service. If a fix's key is missing, Sentinel says which
+setting would let it act instead of guessing.
+
+The ops checks need SquadSync's `/api/ops` endpoints (`server/src/routes/ops.ts` in squad_alert).
+Set `SENTINEL_TARGET=simulator` to go back to the demo environment; the benchmark always uses the simulator.
 
 ## Deploy to the cloud (no Docker)
 

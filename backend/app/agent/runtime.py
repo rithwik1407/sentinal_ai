@@ -22,7 +22,7 @@ from app.agent.memory import summarize
 from app.agent.planner import Decision, Planner, RuleBasedPlanner
 from app.agent.report import build_report
 from app.agent.state import Finding, IncidentState, Phase, PlanStep, ToolCallRecord
-from app.agent.verification import verify_recovery
+from app.agent.verification import run_checks
 from app.approvals.service import ApprovalService
 from app.incidents.repository import IncidentRepository
 from app.llm.base import LLMError
@@ -43,7 +43,7 @@ class AgentRuntime:
                  approvals: ApprovalService, simulator: Any, clock: Clock,
                  config: Callable[[], RuntimeConfig], planner_factory: Callable[[RuntimeConfig], Planner],
                  metrics: AgentMetrics | None = None, auto_approve_actor: str | None = None,
-                 seconds_per_tool_call: float = 0.0) -> None:
+                 seconds_per_tool_call: float = 0.0, target: Any = None) -> None:
         self.registry = registry
         self.executor = executor
         self.repo = repo
@@ -55,7 +55,13 @@ class AgentRuntime:
         self.metrics = metrics or AgentMetrics.noop()
         self.auto_approve_actor = auto_approve_actor
         self.seconds_per_tool_call = seconds_per_tool_call
-        self.fallback = RuleBasedPlanner()
+        self.target = target
+        self._sim_fallback = RuleBasedPlanner()
+
+    @property
+    def fallback(self) -> Planner:
+        """The offline playbook for the current target (used without a model and when the model fails)."""
+        return self.target.playbook() if self.target is not None else self._sim_fallback
 
     # ================================================================ entry points
     def start(self, incident_id: str) -> IncidentState:
@@ -102,7 +108,7 @@ class AgentRuntime:
 
         If the call fails, the playbook answers this step. After `llm_max_consecutive_failures` failures the
         model is switched off for the rest of the incident, so a slow or broken API never stalls a run."""
-        if isinstance(planner, RuleBasedPlanner) or state.llm_disabled:
+        if getattr(planner, "is_playbook", False) or state.llm_disabled:
             return fallback_fn(), False
         self._event(state, "llm_request", f"Asking {planner.model or planner.name} to {what}",
                     {"model": planner.model, "what": what})
@@ -267,6 +273,11 @@ class AgentRuntime:
         if self.auto_approve_actor:
             self.approvals.decide(approval.id, True, self.auto_approve_actor, "auto-approved by evaluation harness")
             self.resume(state.incident_id)
+        elif self.config().auto_approve_low_risk and spec.risk.value == "low":
+            self._event(state, "auto_approved", f"{step.tool} is low risk, so it runs without waiting for approval",
+                        {"tool": step.tool, "risk": "low"})
+            self.approvals.decide(approval.id, True, "sentinel (low risk)", "auto-approved: low-risk fix")
+            self.resume(state.incident_id)
 
     def _remediate(self, state: IncidentState, approval, cfg: RuntimeConfig) -> None:
         self._phase(state, Phase.REMEDIATING, f"Executing {approval.tool}")
@@ -290,17 +301,14 @@ class AgentRuntime:
         self._phase(state, Phase.VERIFYING, "Verifying recovery")
 
         def on_check(check: dict[str, Any]) -> None:
+            if "error_rate_pct" in check:
+                detail = f"{check.get('status')}, errors {check.get('error_rate_pct')}%, p95 {check.get('p95_latency_ms')}ms"
+            else:
+                detail = ", ".join(f"{k} {v}" for k, v in check.items() if k not in ("poll", "passed") and v is not None)
             self._event(state, "verification_check",
-                        f"Check {check['poll']}: {'pass' if check['passed'] else 'fail'} "
-                        f"({check.get('status')}, errors {check.get('error_rate_pct')}%, p95 {check.get('p95_latency_ms')}ms)",
-                        check)
+                        f"Check {check['poll']}: {'pass' if check['passed'] else 'fail'} ({detail})", check)
 
-        result = verify_recovery(
-            state.service,
-            run_tool=lambda t, a: self._run_tool(state, t, a, INVESTIGATE, reasoning="verification"),
-            sleep=self.clock.sleep, required_consecutive=cfg.verification_checks,
-            interval_seconds=cfg.verification_interval_seconds, settle_seconds=cfg.verification_settle_seconds,
-            on_check=on_check)
+        result = self._verify(state, approval.tool, cfg, on_check)
         state.verification = result.as_dict()
         self._event(state, "verification_result", ("Recovery verified: " if result.passed else "Not recovered: ")
                     + result.reason, {"passed": result.passed})
@@ -310,6 +318,23 @@ class AgentRuntime:
         else:
             attempt["outcome"] = f"did not resolve: {result.reason}"
             self._after_failed_fix(state, cfg)
+
+    def _verify(self, state: IncidentState, tool: str, cfg: RuntimeConfig, on_check):
+        if self.target is None:
+            from app.targets import SimulatorTarget  # local import: targets depend on the agent package
+            spec = SimulatorTarget.verification(None, state, tool, cfg)  # type: ignore[arg-type]
+        else:
+            spec = self.target.verification(state, tool, cfg)
+
+        def check() -> tuple[bool, dict[str, Any]]:
+            res = self._run_tool(state, spec.tool, dict(spec.args), INVESTIGATE, reasoning="verification")
+            if not (res.ok and res.result):
+                return False, {"status": "unknown", "error": res.error}
+            return spec.passed(res.result)
+
+        return run_checks(check, sleep=self.clock.sleep, required_consecutive=spec.required,
+                          interval_seconds=spec.interval_seconds, settle_seconds=spec.settle_seconds,
+                          max_polls=spec.max_polls, criteria=spec.criteria, on_check=on_check)
 
     def _after_failed_fix(self, state: IncidentState, cfg: RuntimeConfig) -> None:
         if state.remediation_attempts >= cfg.max_remediation_attempts:

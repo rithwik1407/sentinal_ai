@@ -29,6 +29,8 @@ class RuntimeConfig(BaseModel):
     incident_timeout_seconds: float = Field(default=600, ge=30, le=7200)
     auto_detect_incidents: bool = True
     auto_investigate: bool = True
+    # Low-risk fixes (waking the API, setting the Telegram webhook again) run without waiting for a person.
+    auto_approve_low_risk: bool = True
     sim_tool_failure_rate: float = Field(default=0.05, ge=0, le=0.5)
     disabled_tools: list[str] = Field(default_factory=list)
 

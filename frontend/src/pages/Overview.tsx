@@ -3,11 +3,14 @@ import { Link } from "react-router-dom";
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Chip, Empty, ErrorBanner, HealthDot, MiniChart, PageHeader, PageSkeleton, ScrollRegion, Stat, StatusChip, causeLabel, fmtDuration, timeAgo } from "../components/ui";
 import { usePoll } from "../hooks/usePoll";
+import { TargetPanel } from "../components/target";
 import { api, type Report } from "../services/api";
 
 export default function Overview() {
   const { data: m, error } = usePoll(api.metrics, 3000);
-  const { data: sim } = usePoll(api.simState, 3000);
+  const live = !!m?.target && m.target !== "simulator";
+  const { data: sim } = usePoll(() => (m && !live ? api.simState() : Promise.resolve(null)), 3000, [live, !!m]);
+  const { data: target, refresh: refreshTarget } = usePoll(() => (live ? api.target() : Promise.resolve(null)), 10000, [live]);
   const { data: incidents } = usePoll(() => api.incidents(), 4000);
   const latestDone = incidents?.find((i) => i.status === "resolved" || i.status === "escalated" || i.status === "failed");
   const { data: report } = usePoll<Report | null>(() => (latestDone ? api.report(latestDone.id) : Promise.resolve(null)), 0, [latestDone?.id]);
@@ -46,8 +49,10 @@ export default function Overview() {
               <dt className="text-muted">Cost</dt><dd>{report.metrics.tool_calls} tool calls · {report.metrics.blocked_calls} blocked · {report.metrics.retries} retr{Number(report.metrics.retries) === 1 ? "y" : "ies"} · {Number(report.metrics.prompt_tokens) + Number(report.metrics.completion_tokens)} tokens</dd>
               <dd className="col-span-2 mt-1"><Link to={`/incidents/${report.incident_id}`} className="inline-flex items-center gap-1 text-accent2 hover:underline">Open incident <ArrowRight aria-hidden className="h-3 w-3" /></Link></dd>
             </dl>
-          ) : <Empty>No finished incidents yet. Trigger one on the <Link className="text-accent2 hover:underline" to="/simulator">Simulator</Link>.</Empty>}
+          ) : live ? <Empty>No finished incidents yet. Sentinel opens one as soon as a check finds a real problem.</Empty>
+            : <Empty>No finished incidents yet. Trigger one on the <Link className="text-accent2 hover:underline" to="/simulator">Simulator</Link>.</Empty>}
         </section>
+        {live ? (target ? <TargetPanel t={target} onChecked={refreshTarget} /> : <section className="panel"><Empty>Loading SquadSync status…</Empty></section>) : (
         <section aria-labelledby="sh-h" className="panel">
           <h2 id="sh-h" className="panel-h">Service health</h2>
           <ul className="px-4 py-1">
@@ -62,9 +67,10 @@ export default function Overview() {
             ))}
           </ul>
         </section>
+        )}
       </div>
 
-      {sim && (
+      {sim && !live && (
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
           {Object.values(sim.services).map((svc) => (
             <section key={svc.service} aria-label={`${svc.service} error rate`} className="panel p-4">
